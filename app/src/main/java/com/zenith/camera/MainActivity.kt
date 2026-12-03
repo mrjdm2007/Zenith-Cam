@@ -6,7 +6,10 @@ import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.Paint
 import android.graphics.SurfaceTexture
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.os.Build
@@ -22,15 +25,18 @@ import kotlin.math.ln
 import kotlin.math.roundToInt
 
 class MainActivity : Activity() {
-    private val bg = Color.parseColor("#0B0B0D"); private val accent = Color.parseColor("#FFB300"); private val txt = Color.parseColor("#EDEDED"); private val red = Color.parseColor("#E53935")
+    private val bg = Color.parseColor("#0B0B0D"); private val accent = Color.parseColor("#FFB300"); private val txt = Color.parseColor("#EDEDED"); private val dim = Color.parseColor("#9A9AA0"); private val red = Color.parseColor("#E53935")
     private val M = ViewGroup.LayoutParams.MATCH_PARENT; private val W = ViewGroup.LayoutParams.WRAP_CONTENT
     private lateinit var tv: TextureView; private lateinit var engine: CameraEngine
-    private lateinit var stage: FrameLayout; private lateinit var grid: GridView; private lateinit var ring: View; private lateinit var flash: View
-    private lateinit var zoomLabel: TextView; private lateinit var seek: SeekBar
-    private lateinit var ratioBtn: TextView; private lateinit var resBtn: TextView; private lateinit var gridBtn: TextView; private lateinit var fpsBtn: TextView; private lateinit var moreBtn: TextView
-    private lateinit var stabBtn: TextView; private lateinit var afBtn: TextView; private lateinit var kBtn: TextView; private lateinit var aBtn: TextView; private lateinit var bBtn: TextView; private lateinit var rackBtn: TextView
-    private lateinit var adv: LinearLayout; private lateinit var focusRow: LinearLayout; private lateinit var focusSeek: SeekBar; private lateinit var focusLabel: TextView
+    private lateinit var stage: FrameLayout; private lateinit var grid: GridView; private lateinit var ring: View; private lateinit var flash: View; private lateinit var zoomToast: TextView
+    private lateinit var seek: SeekBar; private lateinit var zoomLabel: TextView
+    private lateinit var ratioBtn: TextView; private lateinit var resBtn: TextView; private lateinit var fpsBtn: TextView; private lateinit var proBtn: TextView; private lateinit var gridBtn: ImageView
+    private lateinit var stabBtn: TextView; private lateinit var afBtn: TextView; private lateinit var aBtn: TextView; private lateinit var bBtn: TextView; private lateinit var rackBtn: TextView
+    private lateinit var pro: LinearLayout; private lateinit var lensRow: LinearLayout; private lateinit var focusRow: LinearLayout; private lateinit var focusSeek: SeekBar; private lateinit var focusLabel: TextView
     private lateinit var adj: SeekBar; private lateinit var adjLabel: TextView
+    private lateinit var hdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
+    private lateinit var sInt: SeekBar; private lateinit var sR: SeekBar; private lateinit var sG: SeekBar; private lateinit var sB: SeekBar
+    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false
     private val chips = mutableListOf<TextView>()
     private lateinit var shutter: View; private lateinit var thumb: ImageView; private lateinit var timer: TextView
     private lateinit var photoTab: TextView; private lateinit var videoTab: TextView
@@ -38,17 +44,19 @@ class MainActivity : Activity() {
     private val ui = Handler(Looper.getMainLooper())
     private val pills = mutableListOf<Pair<TextView, Float>>()
     private var isFront = false; private var activeLens: Lens? = null; private var video = false; private var vertical = true
-    private var minZ = 1f; private var maxZ = 1f; private var ratioIdx = 0; private var resIdx = 0; private var uhd = false
+    private var minZ = 1f; private var maxZ = 1f; private var curZoom = 1f; private var ratioIdx = 0; private var resIdx = 0; private var uhd = false
     private var secs = 0; private var lastUri: Uri? = null; private var lastIsVideo = false
     private var sel = 0; private val adjProg = intArrayOf(0, 0, 0, 0); private var mf = false; private var fa = -1; private var fb = -1
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun oval(c: String) = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(Color.parseColor(c)) }
-    private fun pillBg(c: String) = GradientDrawable().apply { cornerRadius = dp(16).toFloat(); setColor(Color.parseColor(c)) }
+    private fun pillBg(c: String, r: Int = 16) = GradientDrawable().apply { cornerRadius = dp(r).toFloat(); setColor(Color.parseColor(c)) }
     private val tick = object : Runnable { override fun run() { secs++; timer.text = "●  %02d:%02d".format(secs / 60, secs % 60); ui.postDelayed(this, 1000) } }
     private val wbNames = mapOf(1 to "Auto", 5 to "Daylight", 6 to "Cloudy", 2 to "Tungsten", 3 to "Fluor.", 8 to "Shade")
+    private val ratioNames = listOf("4:3", "16:9", "16:10"); private val gridNames = listOf("Off", "3×3", "φ")
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Prefs.init(this); DebugLog.init(this)
         tv = TextureView(this)
         engine = CameraEngine(this, tv) { m -> DebugLog.w(m); runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() } }
@@ -56,7 +64,7 @@ class MainActivity : Activity() {
         maxZ = ((engine.back.lastOrNull()?.ratio ?: 1f) * 4f).coerceIn(2f, 10f)
         adjProg[0] = -engine.evRange.lower
         buildUi()
-        engine.onPreview = { s: Size -> runOnUiThread { stage.layoutParams = FrameLayout.LayoutParams(resources.displayMetrics.widthPixels, resources.displayMetrics.widthPixels * s.width / s.height, Gravity.CENTER_VERTICAL) } }
+        engine.onPreview = { s: Size -> runOnUiThread { val w = resources.displayMetrics.widthPixels; stage.layoutParams = FrameLayout.LayoutParams(w, w * s.width / s.height, Gravity.TOP).apply { topMargin = dp(52) } } }
         engine.onSaved = { u, v -> lastUri = u; lastIsVideo = v; loadThumb(u) }
         engine.onRecording = { r -> runOnUiThread { setShutter(r); if (r) { secs = 0; timer.text = "●  00:00"; timer.visibility = View.VISIBLE; ui.postDelayed(tick, 1000) } else { ui.removeCallbacks(tick); timer.visibility = View.GONE } } }
         engine.onSession = { runOnUiThread { updateResLabel(); refreshAdj(); updateStab() } }
@@ -69,11 +77,11 @@ class MainActivity : Activity() {
                 if (v != vertical) { vertical = v; engine.setVertical(v); runOnUiThread { updateVertical() } }
             }
         }
-        // remembered preferences
-        ratioIdx = Prefs.int("ratio", 0); engine.setRatio(ratioIdx); ratioBtn.text = listOf("4:3", "16:9", "16:10")[ratioIdx]
-        uhd = Prefs.int("uhd", 0) == 1; engine.setUhd(uhd); kBtn.text = if (uhd) "4K" else "HD"
-        grid.style = Prefs.int("grid", 0); gridBtn.text = listOf("Grid", "3×3", "φ")[grid.style]
+        ratioIdx = Prefs.int("ratio", 0); engine.setRatio(ratioIdx); ratioBtn.text = ratioNames[ratioIdx]
+        uhd = Prefs.int("uhd", 0) == 1; engine.setUhd(uhd)
+        grid.style = Prefs.int("grid", 0); tintGrid()
         adjProg[3] = Prefs.int("wb", 0); engine.setWb(adjProg[3]); engine.setStab(Prefs.int("stab", -1))
+        hdrOn = Prefs.int("hdr", 0) == 1; engine.hdr = hdrOn; hdrBtn.setTextColor(if (hdrOn) accent else txt)
         tv.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(s: SurfaceTexture, w: Int, h: Int) = resumeCamera()
             override fun onSurfaceTextureSizeChanged(s: SurfaceTexture, w: Int, h: Int) {}
@@ -83,7 +91,9 @@ class MainActivity : Activity() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 1)
     }
 
-    private fun btn(t: String, size: Int = 40, sz: Float = 12f) = TextView(this).apply { text = t; textSize = sz; setTextColor(txt); gravity = Gravity.CENTER; background = oval("#1E1E22"); layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { setMargins(dp(5), 0, dp(5), 0) } }
+    private fun chip(t: String) = TextView(this).apply { text = t; textSize = 12f; setTextColor(txt); gravity = Gravity.CENTER; setPadding(dp(10), dp(6), dp(10), dp(6)); background = pillBg("#1E1E22"); layoutParams = LinearLayout.LayoutParams(W, W).apply { setMargins(dp(3), 0, dp(3), 0) } }
+    private fun roundBtn(t: String, size: Int = 40, sz: Float = 12f) = TextView(this).apply { text = t; textSize = sz; setTextColor(txt); gravity = Gravity.CENTER; background = oval("#26262B"); layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { setMargins(dp(5), 0, dp(5), 0) } }
+    private fun icon(res: Int, size: Int) = ImageView(this).apply { setImageResource(res); setColorFilter(txt); setPadding(dp(size / 4), dp(size / 4), dp(size / 4), dp(size / 4)) }
     private fun slot(v: View, size: Int) = FrameLayout(this).apply { addView(v, FrameLayout.LayoutParams(dp(size), dp(size), Gravity.CENTER)); layoutParams = LinearLayout.LayoutParams(0, W, 1f) }
     private fun styled(s: SeekBar, l: SeekBar.OnSeekBarChangeListener) = s.apply { progressTintList = android.content.res.ColorStateList.valueOf(accent); thumbTintList = progressTintList; setOnSeekBarChangeListener(l) }
     private fun listener(f: (Int, Boolean) -> Unit) = object : SeekBar.OnSeekBarChangeListener {
@@ -92,76 +102,103 @@ class MainActivity : Activity() {
     }
 
     private fun buildUi() {
-        val sw = resources.displayMetrics.widthPixels
-        val root = FrameLayout(this).apply { setBackgroundColor(bg) }
+        val root = FrameLayout(this).apply { setBackgroundColor(bg); fitsSystemWindows = true }
         stage = FrameLayout(this); grid = GridView(this)
         ring = View(this).apply { background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(0); setStroke(dp(2), accent) }; alpha = 0f }
         flash = View(this).apply { setBackgroundColor(Color.WHITE); alpha = 0f }
+        zoomToast = TextView(this).apply { setTextColor(accent); textSize = 22f; setTypeface(typeface, Typeface.BOLD); alpha = 0f }
         stage.addView(tv, FrameLayout.LayoutParams(M, M)); stage.addView(grid, FrameLayout.LayoutParams(M, M)); stage.addView(flash, FrameLayout.LayoutParams(M, M))
-        stage.addView(ring, FrameLayout.LayoutParams(dp(64), dp(64)))
-        stage.setOnTouchListener { _, e -> if (e.action == MotionEvent.ACTION_UP && !mf) { engine.tap(e.x / stage.width, e.y / stage.height); ring.x = e.x - dp(32); ring.y = e.y - dp(32); ring.animate().cancel(); ring.alpha = 1f; ring.animate().alpha(0f).setStartDelay(700).setDuration(300).start() }; true }
-        root.addView(stage, FrameLayout.LayoutParams(sw, sw * 16 / 9, Gravity.CENTER_VERTICAL))
-        root.addView(TextView(this).apply { text = "Z E N I T H"; setTextColor(txt); textSize = 13f; gravity = Gravity.CENTER; setPadding(0, dp(18), 0, dp(10)) }, FrameLayout.LayoutParams(M, W, Gravity.TOP))
-        timer = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(4), dp(12), dp(4)); visibility = View.GONE; background = pillBg("#E53935") }
-        root.addView(timer, FrameLayout.LayoutParams(W, W, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(52) })
+        stage.addView(ring, FrameLayout.LayoutParams(dp(64), dp(64))); stage.addView(zoomToast, FrameLayout.LayoutParams(W, W, Gravity.CENTER))
+        val pinch = ScaleGestureDetector(this, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(d: ScaleGestureDetector): Boolean { applyZoom(curZoom * d.scaleFactor); flashZoom(); return true }
+        })
+        val taps = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onSingleTapUp(e: MotionEvent): Boolean {
+                if (mf) return true
+                engine.tap(if (isFront) 1 - e.x / stage.width else e.x / stage.width, e.y / stage.height)
+                ring.x = e.x - dp(32); ring.y = e.y - dp(32); ring.animate().cancel(); ring.alpha = 1f; ring.animate().alpha(0f).setStartDelay(700).setDuration(300).start(); return true
+            }
+        })
+        stage.setOnTouchListener { _, e -> pinch.onTouchEvent(e); if (!pinch.isInProgress) taps.onTouchEvent(e); true }
+        val sw = resources.displayMetrics.widthPixels
+        root.addView(stage, FrameLayout.LayoutParams(sw, sw * 16 / 9, Gravity.TOP).apply { topMargin = dp(52) })
 
-        val panel = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; setPadding(dp(20), dp(8), dp(20), dp(16)); setBackgroundColor(Color.parseColor("#CC0B0B0D")) }
-        // shared adjust slider (EV by default; ISO / shutter / WB when chosen in the exposure panel)
+        // top bar
+        val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(18), 0, dp(10), 0) }
+        top.addView(TextView(this).apply { text = "ZENITH"; setTextColor(txt); textSize = 14f; letterSpacing = 0.3f; setTypeface(typeface, Typeface.BOLD) }, LinearLayout.LayoutParams(0, W, 1f))
+        ratioBtn = chip("4:3").apply { setOnClickListener { if (!engine.recording) { ratioIdx = (ratioIdx + 1) % 3; text = ratioNames[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
+        resBtn = chip("MP").apply { setOnClickListener { onRes() } }
+        fpsBtn = chip("30").apply { visibility = View.GONE; setOnClickListener { toggleFps() } }
+        gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 3; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
+        proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
+        hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
+        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, gridBtn, proBtn).forEach { top.addView(it) }
+        root.addView(top, FrameLayout.LayoutParams(M, dp(52), Gravity.TOP))
+        timer = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(4), dp(12), dp(4)); visibility = View.GONE; background = pillBg("#E53935") }
+        root.addView(timer, FrameLayout.LayoutParams(W, W, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(62) })
+
+        // pro drawer
+        pro = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; visibility = View.GONE; setPadding(dp(14), dp(10), dp(14), dp(10)); background = pillBg("#EE141418", 20) }
+        val zRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        zoomLabel = TextView(this).apply { setTextColor(accent); textSize = 12f; minWidth = dp(76) }
+        seek = styled(SeekBar(this).apply { max = 1000 }, listener { p, u -> if (u) applyZoom(minZ * exp(p / 1000f * ln(maxZ / minZ))) })
+        zRow.addView(zoomLabel); zRow.addView(seek, LinearLayout.LayoutParams(0, W, 1f))
+        val chipRow = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, dp(2)) }
+        listOf("ISO", "SHUTTER", "WB", "EV").forEachIndexed { i, n -> val c = chip(n).apply { textSize = 11f; setOnClickListener { sel = intArrayOf(1, 2, 3, 0)[i]; updateChips(); refreshAdj() } }; chips += c; chipRow.addView(c) }
         val adjRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
         adjLabel = TextView(this).apply { setTextColor(txt); textSize = 12f; minWidth = dp(76) }
         adj = styled(SeekBar(this), listener { p, u -> if (u) onAdj(p) })
         adjRow.addView(adjLabel); adjRow.addView(adj, LinearLayout.LayoutParams(0, W, 1f))
-        zoomLabel = TextView(this).apply { setTextColor(accent); textSize = 15f; gravity = Gravity.CENTER }
-        seek = styled(SeekBar(this).apply { max = 1000 }, listener { p, u -> if (u) applyZoom(minZ * exp(p / 1000f * ln(maxZ / minZ))) })
-        val lensRow = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(4)) }
-        (engine.back.map { it.ratio } + 1.4f).distinct().sorted().forEach { r -> val t = btn("", 44, 13f).apply { setOnClickListener { applyZoom(r) } }; pills += t to r; lensRow.addView(t) }
-
-        // main tools
-        val tools = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        ratioBtn = btn("4:3").apply { setOnClickListener { if (!engine.recording) { ratioIdx = (ratioIdx + 1) % 3; text = listOf("4:3", "16:9", "16:10")[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
-        resBtn = btn("MP", 40, 10f).apply { setOnClickListener { val n = engine.photoSizes().size; if (!video && n > 1 && !engine.recording) { resIdx = (resIdx + 1) % n; engine.setRes(resIdx); updateResLabel() } } }
-        gridBtn = btn("Grid").apply { setOnClickListener { grid.style = (grid.style + 1) % 3; text = listOf("Grid", "3×3", "φ")[grid.style]; Prefs.put("grid", grid.style); updateVertical() } }
-        fpsBtn = btn("30").apply { setOnClickListener { toggleFps() } }
-        moreBtn = btn("⋯", 40, 18f).apply { setOnClickListener { adv.visibility = if (adv.visibility == View.VISIBLE) View.GONE else View.VISIBLE; if (adv.visibility == View.GONE) { sel = 0; updateChips(); refreshAdj() } } }
-        listOf(ratioBtn, resBtn, gridBtn, fpsBtn, moreBtn).forEach { tools.addView(it) }
-
-        // advanced: exposure chips, stabilisation, AF/MF, 4K, focus tools
-        adv = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER_HORIZONTAL; visibility = View.GONE; setPadding(0, dp(8), 0, 0) }
-        val chipRow = LinearLayout(this).apply { gravity = Gravity.CENTER }
-        listOf("ISO", "SHUTTER", "WB", "EV").forEachIndexed { i, n ->
-            val c = TextView(this).apply { text = n; textSize = 11f; setTextColor(txt); gravity = Gravity.CENTER; setPadding(dp(10), dp(6), dp(10), dp(6)); background = pillBg("#1E1E22")
-                layoutParams = LinearLayout.LayoutParams(W, W).apply { setMargins(dp(4), 0, dp(4), 0) }
-                setOnClickListener { sel = intArrayOf(1, 2, 3, 0)[i]; updateChips(); refreshAdj() } }
-            chips += c; chipRow.addView(c)
-        }
-        val row2 = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, 0) }
-        stabBtn = btn("—", 40, 9f).apply { setOnClickListener { cycleStab() } }
-        afBtn = btn("AF").apply { setOnClickListener { toggleMf() } }
-        kBtn = btn("HD").apply { setOnClickListener { if (!engine.recording) { uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); text = if (uhd) "4K" else "HD" } } }
-        aBtn = btn("A").apply { visibility = View.GONE; setOnClickListener { fa = focusSeek.progress; setTextColor(accent) } }
-        bBtn = btn("B").apply { visibility = View.GONE; setOnClickListener { fb = focusSeek.progress; setTextColor(accent) } }
-        rackBtn = btn("Rack", 40, 10f).apply { visibility = View.GONE; setOnClickListener { rack() } }
-        listOf(stabBtn, afBtn, kBtn, aBtn, bBtn, rackBtn).forEach { row2.addView(it) }
+        val row2 = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) }
+        stabBtn = roundBtn("—", 40, 9f).apply { setOnClickListener { cycleStab() } }
+        afBtn = roundBtn("AF").apply { setOnClickListener { toggleMf() } }
+        aBtn = roundBtn("A").apply { visibility = View.GONE; setOnClickListener { fa = focusSeek.progress; setTextColor(accent) } }
+        bBtn = roundBtn("B").apply { visibility = View.GONE; setOnClickListener { fb = focusSeek.progress; setTextColor(accent) } }
+        rackBtn = roundBtn("Rack", 40, 10f).apply { visibility = View.GONE; setOnClickListener { rack() } }
+        listOf(stabBtn, afBtn, aBtn, bBtn, rackBtn).forEach { row2.addView(it) }
         focusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE }
         focusLabel = TextView(this).apply { setTextColor(txt); textSize = 12f; minWidth = dp(76); text = "∞" }
         focusSeek = styled(SeekBar(this).apply { max = 1000 }, listener { p, u -> if (u) engine.setFocus(p / 1000f) })
         focusRow.addView(focusLabel); focusRow.addView(focusSeek, LinearLayout.LayoutParams(0, W, 1f))
-        adv.addView(chipRow); adv.addView(row2); adv.addView(focusRow)
+        manualPane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        listOf<View>(zRow, chipRow, adjRow, row2, focusRow).forEach { manualPane.addView(it) }
+        lookPane = buildLookPane()
+        val tabRow = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(6)) }
+        val tabM = chip("MANUAL").apply { setTextColor(accent) }; val tabL = chip("LOOK")
+        tabM.setOnClickListener { manualPane.visibility = View.VISIBLE; lookPane.visibility = View.GONE; tabM.setTextColor(accent); tabL.setTextColor(txt) }
+        tabL.setOnClickListener { manualPane.visibility = View.GONE; lookPane.visibility = View.VISIBLE; tabL.setTextColor(accent); tabM.setTextColor(txt) }
+        tabRow.addView(tabM); tabRow.addView(tabL)
+        pro.addView(tabRow); pro.addView(manualPane); pro.addView(lookPane)
 
-        val modes = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(8), 0, dp(6)) }
-        photoTab = TextView(this).apply { text = "PHOTO"; textSize = 13f; setPadding(dp(16), dp(4), dp(16), dp(4)); setOnClickListener { setVideo(false) } }
-        videoTab = TextView(this).apply { text = "VIDEO"; textSize = 13f; setPadding(dp(16), dp(4), dp(16), dp(4)); setOnClickListener { setVideo(true) } }
+        // lens selector (floating pill)
+        lensRow = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(dp(6), dp(5), dp(6), dp(5)); background = pillBg("#A6000000", 26) }
+        (engine.back.map { it.ratio } + 1.4f).distinct().sorted().forEach { r -> val t = roundBtn("", 42, 13f).apply { setOnClickListener { applyZoom(r) } }; pills += t to r; lensRow.addView(t) }
+        val modes = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(10), 0, dp(8)) }
+        photoTab = TextView(this).apply { text = "PHOTO"; textSize = 13f; letterSpacing = 0.15f; setPadding(dp(18), dp(4), dp(18), dp(4)); setOnClickListener { setVideo(false) } }
+        videoTab = TextView(this).apply { text = "VIDEO"; textSize = 13f; letterSpacing = 0.15f; setPadding(dp(18), dp(4), dp(18), dp(4)); setOnClickListener { setVideo(true) } }
         modes.addView(photoTab); modes.addView(videoTab)
-        thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = GradientDrawable().apply { cornerRadius = dp(10).toFloat(); setColor(Color.parseColor("#1E1E22")) }; clipToOutline = true; outlineProvider = ViewOutlineProvider.BACKGROUND
+        thumb = ImageView(this).apply { scaleType = ImageView.ScaleType.CENTER_CROP; background = pillBg("#26262B", 12); clipToOutline = true; outlineProvider = ViewOutlineProvider.BACKGROUND
             setOnClickListener { lastUri?.let { u -> try { startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(u, if (lastIsVideo) "video/mp4" else "image/jpeg").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)) } catch (_: Exception) {} } } }
-        shutter = View(this).apply { setOnClickListener { onShutter() } }
-        val flip = btn("⟲", 52, 20f).apply { setOnClickListener { flipCamera() } }
+        shutter = View(this).apply { setOnClickListener { performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY); onShutter() } }
+        val flip = icon(R.drawable.ic_flip, 52).apply { background = oval("#26262B"); setOnClickListener { flipCamera() } }
         val shutterRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
-        shutterRow.addView(slot(thumb, 52)); shutterRow.addView(slot(shutter, 72)); shutterRow.addView(slot(flip, 52))
-        listOf<View>(adjRow, zoomLabel, seek, lensRow, tools, adv, modes).forEach { panel.addView(it) }
-        panel.addView(shutterRow, LinearLayout.LayoutParams(M, W))
-        root.addView(panel, FrameLayout.LayoutParams(M, W, Gravity.BOTTOM))
+        shutterRow.addView(slot(thumb, 52)); shutterRow.addView(slot(shutter, 74)); shutterRow.addView(slot(flip, 52))
+        val bottom = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(12), dp(24), dp(12), dp(14)); background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(0x000B0B0D, 0xF20B0B0D.toInt())) }
+        bottom.addView(pro, LinearLayout.LayoutParams(M, W).apply { bottomMargin = dp(10) })
+        bottom.addView(lensRow, LinearLayout.LayoutParams(W, W).apply { gravity = Gravity.CENTER_HORIZONTAL })
+        bottom.addView(modes); bottom.addView(shutterRow, LinearLayout.LayoutParams(M, W))
+        root.addView(bottom, FrameLayout.LayoutParams(M, W, Gravity.BOTTOM))
         setContentView(root); setVideo(false); updateUi(1f); updateChips(); refreshAdj()
+    }
+
+    private fun tintGrid() { gridBtn.setColorFilter(if (grid.style == 0) dim else accent); Toast.makeText(this, "Grid: ${gridNames[grid.style]}", Toast.LENGTH_SHORT).show() }
+    private fun togglePro() { val open = pro.visibility != View.VISIBLE; pro.visibility = if (open) View.VISIBLE else View.GONE; proBtn.setTextColor(if (open) accent else txt); if (!open) { sel = 0; updateChips(); refreshAdj() } }
+    private fun flashZoom() { zoomToast.text = String.format("%.1fx", curZoom); zoomToast.animate().cancel(); zoomToast.alpha = 1f; zoomToast.animate().alpha(0f).setStartDelay(600).setDuration(300).start() }
+    private fun onRes() {
+        if (engine.recording) return
+        if (video) { uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel() }
+        else { val n = engine.photoSizes().size; if (n > 1) { resIdx = (resIdx + 1) % n; engine.setRes(resIdx); updateResLabel() } }
     }
 
     // ---- exposure panel ----
@@ -172,7 +209,7 @@ class MainActivity : Activity() {
         val hi = minOf(r.upper, if (video) 1_000_000_000L / engine.wantFps else 250_000_000L)
         return (r.lower * Math.pow(hi.toDouble() / r.lower, (p - 1) / 99.0)).toLong()
     }
-    private fun updateChips() = chips.forEachIndexed { i, c -> val s = intArrayOf(1, 2, 3, 0)[i] == sel; c.background = pillBg(if (s) "#3A3A3F" else "#1E1E22") }
+    private fun updateChips() = chips.forEachIndexed { i, c -> c.background = pillBg(if (intArrayOf(1, 2, 3, 0)[i] == sel) "#3A3A3F" else "#1E1E22") }
     private fun refreshAdj() {
         val l = cur()
         when (sel) {
@@ -203,6 +240,39 @@ class MainActivity : Activity() {
         chips[3].text = "EV %+.1f".format((adjProg[0] + engine.evRange.lower) * engine.evStep)
         chips[0].setTextColor(if (adjProg[1] > 0) accent else txt); chips[1].setTextColor(if (adjProg[2] > 0) accent else txt)
         if (mf) focusLabel.text = if (fd < 0.05f) "∞" else "%.2f m".format(1 / fd)
+    }
+
+    // ---- looks ----
+    private fun lookRow(pane: LinearLayout, name: String, max: Int, onP: (Int) -> Unit): SeekBar {
+        val r = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        r.addView(TextView(this).apply { text = name; setTextColor(txt); textSize = 12f; minWidth = dp(76) })
+        val s = styled(SeekBar(this).apply { this.max = max }, listener { p, u -> if (u) onP(p) })
+        r.addView(s, LinearLayout.LayoutParams(0, W, 1f)); pane.addView(r); return s
+    }
+    private fun buildLookPane(): LinearLayout {
+        val pane = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, 0, 0, dp(4)) }
+        Looks.names.forEachIndexed { i, n ->
+            val c = chip(n).apply { textSize = 11f; setOnClickListener { lookP.look = i; if (i > 0 && lookP.intensity < 0.05f) lookP.intensity = 1f; applyLook(); updateLookUi() } }
+            presetChips += c; row.addView(c)
+        }
+        pane.addView(row)
+        sInt = lookRow(pane, "Intensity", 100) { lookP.intensity = it / 100f; applyLook() }
+        sR = lookRow(pane, "Red", 200) { lookP.r = (it - 100) / 100f; applyLook() }
+        sG = lookRow(pane, "Green", 200) { lookP.g = (it - 100) / 100f; applyLook() }
+        sB = lookRow(pane, "Blue", 200) { lookP.b = (it - 100) / 100f; applyLook() }
+        return pane
+    }
+    private fun applyLook() {
+        val cm = Looks.matrix(lookP)
+        tv.setLayerPaint(cm?.let { Paint().apply { colorFilter = ColorMatrixColorFilter(it) } })
+        engine.look = cm
+        cur()?.let { Looks.save(it, lookP) }
+    }
+    private fun loadLook(l: Lens) { lookP = Looks.load(l); updateLookUi(); applyLook() }   // colour settings are remembered per lens
+    private fun updateLookUi() {
+        presetChips.forEachIndexed { i, c -> c.background = pillBg(if (i == lookP.look) "#3A3A3F" else "#1E1E22"); c.setTextColor(if (i == lookP.look) accent else txt) }
+        sInt.progress = (lookP.intensity * 100).roundToInt(); sR.progress = ((lookP.r + 1) * 100).roundToInt(); sG.progress = ((lookP.g + 1) * 100).roundToInt(); sB.progress = ((lookP.b + 1) * 100).roundToInt()
     }
 
     // ---- focus ----
@@ -238,13 +308,12 @@ class MainActivity : Activity() {
     private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
     private fun setShutter(rec: Boolean) {
         shutter.background = GradientDrawable().apply {
-            if (rec) { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(16).toFloat() } else shape = GradientDrawable.OVAL
+            if (rec) { shape = GradientDrawable.RECTANGLE; cornerRadius = dp(18).toFloat() } else shape = GradientDrawable.OVAL
             setColor(if (video) red else Color.WHITE); setStroke(dp(5), Color.parseColor("#66FFFFFF"))
         }
     }
     private fun updateResLabel() {
-        val s = engine.photoSizes().getOrNull(resIdx)
-        resBtn.text = s?.let { "${(it.width * it.height / 1e6).roundToInt()}\nMP" } ?: "MP"; resBtn.alpha = if (video) 0.4f else 1f
+        resBtn.text = if (video) (if (uhd) "4K" else "HD") else engine.photoSizes().getOrNull(resIdx)?.let { "${(it.width * it.height / 1e6).roundToInt()}MP" } ?: "MP"
     }
     /** Vertical video: no ratio selector and no phi (Fibonacci) guide. */
     private fun updateVertical() {
@@ -253,7 +322,8 @@ class MainActivity : Activity() {
     }
     private fun setVideo(v: Boolean) {
         if (engine.recording) return
-        video = v; photoTab.setTextColor(if (v) txt else accent); videoTab.setTextColor(if (v) accent else txt)
+        video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
+        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel()
     }
     private fun onShutter() {
@@ -266,44 +336,45 @@ class MainActivity : Activity() {
 
     private fun toProgress(z: Float) = (ln(z / minZ) / ln(maxZ / minZ) * 1000).toInt().coerceIn(0, 1000)
     private fun lensFor(z: Float): Lens? = engine.back.lastOrNull { it.ratio <= z + 0.05f } ?: engine.back.firstOrNull()
-    private fun seekZoom() = minZ * exp(seek.progress / 1000f * ln(maxZ / minZ))
-
     private fun applyZoom(z: Float) {
         val zz = z.coerceIn(minZ, maxZ)
         if (isFront) { engine.setZoom(zz.coerceAtLeast(1f)); updateUi(zz); return }
         val l = lensFor(zz) ?: return
         if (l != activeLens) {
-            if (engine.recording) { toast("Lens can't change while recording"); updateUi(seekZoom()); return }
+            if (engine.recording) { toast("Lens can't change while recording"); return }
             if (mf) setMf(false)
             activeLens = l; loadFps(l); engine.open(l, zz)
         } else engine.setZoom(zz)
         updateUi(zz)
     }
-
     private fun updateUi(z: Float) {
-        zoomLabel.text = String.format("%.1fx", z); seek.progress = toProgress(z)
+        curZoom = z; zoomLabel.text = String.format("Zoom %.1fx", z); seek.progress = toProgress(z)
+        val selR = if (abs(z - 1.4f) < 0.05f && pills.any { it.second == 1.4f }) 1.4f else lensFor(z)?.ratio
         pills.forEach { (t, r) ->
-            val sel = abs(r - z) < 0.05f; val n = String.format("%.1f", r).removeSuffix(".0")
-            t.text = if (sel) n + "x" else n; t.setTextColor(if (sel) accent else txt); t.background = oval(if (sel) "#3A3A3F" else "#1E1E22")
+            val s = r == selR
+            t.text = if (s) String.format("%.1f", z).removeSuffix(".0") + "x" else String.format("%.1f", r).removeSuffix(".0")
+            t.setTextColor(if (s) accent else txt); t.background = oval(if (s) "#3A3A3F" else "#26262B")
         }
     }
 
     private fun cur() = if (isFront) engine.front else activeLens
-    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "$f" }
+    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l) }
     private fun toggleFps() {
         val l = cur() ?: return
         val n = when (engine.wantFps) { 30 -> if (engine.supports60(l)) 60 else 24; 60 -> 24; else -> 30 }
-        engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "$n"
+        engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
     }
     private fun flipCamera() {
         if (engine.recording) { toast("Can't flip while recording"); return }
         isFront = !isFront; if (mf) setMf(false)
+        tv.scaleX = if (isFront) -1f else 1f            // mirrored selfie preview (saved files are not mirrored)
+        lensRow.visibility = if (isFront) View.INVISIBLE else View.VISIBLE
         if (isFront) { activeLens = engine.front; engine.front?.let { loadFps(it); engine.open(it, 1f) } } else { activeLens = null; applyZoom(1f) }
         updateUi(1f)
     }
     private fun resumeCamera() {
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED || !tv.isAvailable) return
-        isFront = false; activeLens = null; applyZoom(1f)   // always opens at 1x on the main lens
+        isFront = false; tv.scaleX = 1f; lensRow.visibility = View.VISIBLE; activeLens = null; applyZoom(1f)   // always opens at 1x on the main lens
     }
 
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { resumeCamera() }

@@ -7,7 +7,7 @@ import android.content.SharedPreferences
 object Prefs {
     private lateinit var sp: SharedPreferences
     fun init(c: Context) { sp = c.getSharedPreferences("zenith", Context.MODE_PRIVATE) }
-    private fun key(l: Lens) = "${l.front}_${l.physicalId ?: l.logicalId}"
+    fun key(l: Lens) = "${l.front}_${l.physicalId ?: l.logicalId}"
     fun int(k: String, d: Int) = sp.getInt(k, d)
     fun put(k: String, v: Int) = sp.edit().putInt(k, v).apply()
     fun fps(l: Lens) = sp.getInt("fps_${key(l)}", 30)

@@ -4,6 +4,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.ColorMatrix
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.SurfaceTexture
@@ -55,6 +56,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     @Volatile var recording = false; private set
     @Volatile var wantFps = 30
     @Volatile var orientation = 0
+    @Volatile var look: ColorMatrix? = null
+    @Volatile var hdr = false
+    private var hdrWant = false; private val hdrShots = mutableListOf<ByteArray>()
     @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
     private var lockIso = 0; private var lockNs = 0L; private var lockEv = 0; private var lastRd = 0L
 
@@ -141,11 +145,11 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val outs = mutableListOf(sf)
         if (mode == Mode.PHOTO) {
             val js = psizes(l, eff()).let { it.getOrNull(resIdx) ?: it.firstOrNull() } ?: run { onError("No JPEG size available"); return }
-            val r = ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 2)
+            val r = ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 3)
             r.setOnImageAvailableListener({ x ->
                 val im = x.acquireNextImage() ?: return@setOnImageAvailableListener
-                try { val b = im.planes[0].buffer; val a = ByteArray(b.remaining()); b.get(a); onSaved(Storage.saveJpeg(ctx, a), false) }
-                catch (e: Exception) { DebugLog.w("save failed: ${e.message}"); onError("Saving photo failed") } finally { im.close() }
+                try { val b = im.planes[0].buffer; val a = ByteArray(b.remaining()); b.get(a); onJpeg(a) }
+                catch (e: Exception) { DebugLog.w("read failed: ${e.message}"); onError("Saving photo failed") } finally { im.close() }
             }, h)
             reader = r; outs += r.surface
         } else if (recording) outs += recorder!!.surface
@@ -164,10 +168,30 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         } catch (e: Exception) { onError("Session failed: ${e.message}") }
     }
 
+    /** Photos get the Look baked in; HDR combines the normal and under-exposed frames (Ultra HDR on Android 14+). */
+    private fun onJpeg(a: ByteArray) {
+        val lk = look
+        if (hdrWant) {
+            hdrShots += a
+            if (hdrShots.size < 2) return
+            val n = hdrShots[0]; val u = hdrShots[1]; hdrShots.clear(); hdrWant = false
+            Thread {
+                try { onSaved(Processor.hdr(ctx, n, u, lk), false) }
+                catch (e: Throwable) { DebugLog.w("hdr failed: ${e.message}"); onError("HDR failed, saved a normal photo"); runCatching { onSaved(Processor.photo(ctx, n, lk), false) } }
+            }.start()
+        } else Thread {
+            try { onSaved(Processor.photo(ctx, a, lk), false) } catch (e: Throwable) { DebugLog.w("save failed: ${e.message}"); onError("Saving photo failed") }
+        }.start()
+    }
+
+    /** Crop region matches the output aspect ratio (a mismatch stretches the preview on FREEFORM-crop devices). */
     private fun crop(l: Lens): Rect {
         val ar = chars(l).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
-        val f = (zoom / l.ratio).coerceAtLeast(1f); val w = (ar.width() / f).toInt(); val hh = (ar.height() / f).toInt()
-        return Rect(ar.centerX() - w / 2, ar.centerY() - hh / 2, ar.centerX() + w / 2, ar.centerY() + hh / 2)
+        val (rw, rh) = RT[eff()]
+        var w = ar.width().toFloat(); var hh = w * rh / rw
+        if (hh > ar.height()) { hh = ar.height().toFloat(); w = hh * rw / rh }
+        val f = (zoom / l.ratio).coerceAtLeast(1f); w /= f; hh /= f
+        return Rect((ar.centerX() - w / 2).toInt(), (ar.centerY() - hh / 2).toInt(), (ar.centerX() + w / 2).toInt(), (ar.centerY() + hh / 2).toInt())
     }
 
     /** Exposure: manual ISO/shutter if set; else, while recording, exposure is locked at record start and EV scales it. */
@@ -242,11 +266,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun capture() = h.post {
         val s = sess ?: return@post; val d = dev ?: return@post; val l = lens ?: return@post; val r = reader ?: return@post
         try {
-            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+            fun req(shift: Int) = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(r.surface); base(this, l)
+                if (shift != 0) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev - shift).coerceIn(evRange.lower, evRange.upper))
                 set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, 95.toByte())
-            }
-            s.capture(b.build(), null, h)
+            }.build()
+            if (hdr && isoManual == 0 && shutNs == 0L && evStep > 0f) { hdrShots.clear(); hdrWant = true; s.captureBurst(listOf(req(0), req(Math.round(2f / evStep))), null, h) }
+            else s.capture(req(0), null, h)
         } catch (e: Exception) { DebugLog.w("capture failed: ${e.message}"); onError("Capture failed") }
     }
 
@@ -289,7 +315,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         runCatching { sess?.stopRepeating(); sess?.abortCaptures() }
         if (recStarted) runCatching { r?.stop() }.onFailure { DebugLog.w("stop failed: ${it.message}") }
         recStarted = false; r?.release(); recorder = null; runCatching { recPfd?.close() }; recPfd = null; recUri = null
-        u?.let { Storage.done(ctx, it); onSaved(it, true) }
+        u?.let {
+            Storage.done(ctx, it); val lk = look
+            if (lk != null) { onError("Applying look to video…"); Processor.bakeVideo(ctx, it, lk) { nu -> onSaved(nu, true) } } else onSaved(it, true)
+        }
         onRecording(false)
         if (restart) startSession()
     }
