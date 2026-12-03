@@ -1,0 +1,8 @@
+<resources>
+    <color name="zenith_bg">#0B0B0D</color>
+    <style name="Theme.Zenith" parent="android:Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/zenith_bg</item>
+        <item name="android:statusBarColor">@color/zenith_bg</item>
+        <item name="android:navigationBarColor">@color/zenith_bg</item>
+    </style>
+</resources>

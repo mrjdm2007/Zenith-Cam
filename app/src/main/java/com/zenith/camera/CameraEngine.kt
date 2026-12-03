@@ -1,0 +1,296 @@
+package com.zenith.camera
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.graphics.ImageFormat
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.*
+import android.hardware.camera2.params.MeteringRectangle
+import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.SessionConfiguration
+import android.media.ImageReader
+import android.media.MediaRecorder
+import android.net.Uri
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.ParcelFileDescriptor
+import android.util.Range
+import android.util.Size
+import android.view.Surface
+import android.view.TextureView
+
+enum class Mode { PHOTO, VIDEO }
+
+/** Camera2 engine: physical lenses, JPEG/video capture, manual exposure + focus, white balance, stabilisation. */
+class CameraEngine(private val ctx: Context, private val tv: TextureView, private val onError: (String) -> Unit) {
+    private val cm = ctx.getSystemService(CameraManager::class.java)
+    val lenses = LensMapper.map(cm)
+    val back get() = lenses.filter { !it.front }
+    val front get() = lenses.firstOrNull { it.front }
+    var onPreview: (Size) -> Unit = {}
+    var onSaved: (Uri, Boolean) -> Unit = { _, _ -> }
+    var onRecording: (Boolean) -> Unit = {}
+    var onReadout: (Int, Long, Float) -> Unit = { _, _, _ -> }
+    var onSession: () -> Unit = {}
+
+    private val ref = back.firstOrNull()?.let { cm.getCameraCharacteristics(it.logicalId) }
+    val evRange: Range<Int> = ref?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE) ?: Range(0, 0)
+    val evStep: Float = ref?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_STEP)?.toFloat() ?: 0f
+
+    private val thread = HandlerThread("zenith-cam").apply { start() }
+    private val h = Handler(thread.looper)
+    private val RT = listOf(4 to 3, 16 to 9, 16 to 10)
+    private var dev: CameraDevice? = null; private var sess: CameraCaptureSession? = null; private var devId: String? = null
+    private var surface: Surface? = null; private var reader: ImageReader? = null
+    private var recorder: MediaRecorder? = null; private var recPfd: ParcelFileDescriptor? = null; private var recUri: Uri? = null
+    private var recStarted = false; private var gen = 0
+    private var lens: Lens? = null; private var zoom = 1f; private var ev = 0; private var af: MeteringRectangle? = null
+    private var ratio = 0; private var mode = Mode.PHOTO; private var resIdx = 0; private var uhd = false
+    private var isoManual = 0; private var shutNs = 0L; private var wb = 0; private var mf = false; private var focus = 0f
+    var stab = -1; private set
+    @Volatile private var vertical = true
+    @Volatile var recording = false; private set
+    @Volatile var wantFps = 30
+    @Volatile var orientation = 0
+    @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
+    private var lockIso = 0; private var lockNs = 0L; private var lockEv = 0; private var lastRd = 0L
+
+    private fun eff() = if (mode == Mode.VIDEO && vertical) 1 else ratio
+    private fun chars(l: Lens) = cm.getCameraCharacteristics(l.logicalId)
+    private fun <T> g(l: Lens, k: CameraCharacteristics.Key<T>): T? =
+        l.physicalId?.let { runCatching { cm.getCameraCharacteristics(it).get(k) }.getOrNull() } ?: chars(l).get(k)
+    private fun rot(l: Lens): Int {
+        val so = chars(l).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        return if (l.front) (so + orientation) % 360 else (so - orientation + 360) % 360
+    }
+
+    // ---- capability queries (used by the UI) ----
+    fun supports60(l: Lens): Boolean {
+        fun has(id: String) = cm.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 }
+        return has(l.logicalId) == true && (l.physicalId?.let { runCatching { has(it) }.getOrNull() } ?: true)
+    }
+    fun isoRange(l: Lens): Range<Int>? = g(l, CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+    fun shutRange(l: Lens): Range<Long>? = g(l, CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+    fun minFocus(l: Lens): Float = g(l, CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+    fun focusNorm(l: Lens): Float = if (minFocus(l) > 0) (lastFocusD / minFocus(l)).coerceIn(0f, 1f) else 0f
+    fun wbModes(l: Lens): List<Int> { val a = chars(l).get(CameraCharacteristics.CONTROL_AWB_AVAILABLE_MODES)?.toList() ?: listOf(1); return listOf(1, 5, 6, 2, 3, 8).filter { it in a } }
+    /** 0 OIS, 1 EIS, 2 OIS+EIS, 3 EIS-only */
+    fun stabModes(l: Lens): List<Int> {
+        val ois = g(l, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)?.contains(1) == true
+        val eis = chars(l).get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)?.contains(1) == true
+        return buildList { if (ois) add(0); if (eis) { add(1); if (ois) add(2); add(3) } }
+    }
+    private fun psizes(l: Lens, ri: Int): List<Size> {
+        val (rw, rh) = RT[ri]
+        val all = (g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!.getOutputSizes(ImageFormat.JPEG) ?: emptyArray()).toList()
+        val a = all.filter { it.width * rh == it.height * rw }.ifEmpty { all }.sortedByDescending { it.width.toLong() * it.height }
+        return a.filter { it.width.toLong() * it.height >= 6_000_000 }.ifEmpty { a.take(1) }
+    }
+    fun photoSizes(): List<Size> = lens?.let { psizes(it, ratio) } ?: emptyList()
+
+    // ---- setters ----
+    @SuppressLint("MissingPermission")
+    fun open(l: Lens, z: Float) = h.post {
+        lens = l; zoom = z; af = null; resIdx = 0
+        if (devId == l.logicalId && dev != null) startSession() else {
+            closeAll(); devId = l.logicalId
+            try {
+                cm.openCamera(l.logicalId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(d: CameraDevice) { dev = d; startSession() }
+                    override fun onDisconnected(d: CameraDevice) { d.close(); dev = null }
+                    override fun onError(d: CameraDevice, e: Int) { d.close(); dev = null; onError("Camera error $e") }
+                }, h)
+            } catch (e: Exception) { onError("Open failed: ${e.message}") }
+        }
+    }
+    fun setZoom(z: Float) = h.post { zoom = z; repeat() }
+    fun setFps(f: Int) = h.post { wantFps = f; repeat() }
+    fun setEv(v: Int) = h.post { ev = v; repeat() }
+    fun setIso(v: Int) { isoManual = v; h.post { repeat() } }
+    fun setShutter(ns: Long) { shutNs = ns; h.post { repeat() } }
+    fun setWb(i: Int) { wb = i; h.post { repeat() } }
+    fun setMf(b: Boolean) { mf = b; if (b) af = null; h.post { repeat() } }
+    fun setFocus(f: Float) { focus = f; h.post { repeat() } }
+    fun setStab(s: Int) { stab = s; h.post { repeat() } }
+    fun setUhd(b: Boolean) { uhd = b }
+    fun setVertical(v: Boolean) = h.post { if (vertical != v) { vertical = v; if (mode == Mode.VIDEO && !recording) startSession() } }
+    fun setRes(i: Int) = h.post { if (!recording) { resIdx = i; startSession() } }
+    fun setMode(m: Mode) = h.post { if (!recording) { mode = m; af = null; startSession() } }
+    fun setRatio(r: Int) = h.post { if (!recording) { ratio = r; resIdx = 0; startSession() } }
+    fun close() = h.post { closeAll() }
+    fun toggleRecord() = h.post { if (recording) finishRec(true) else if (mode == Mode.VIDEO) startRec() }
+
+    private fun closeAll() {
+        gen++; if (recording) finishRec(false)
+        sess?.close(); dev?.close(); surface?.release(); reader?.close()
+        sess = null; dev = null; surface = null; reader = null; devId = null
+    }
+
+    private fun startSession() {
+        val d = dev ?: return; val l = lens ?: return; val my = ++gen
+        sess?.close(); sess = null; surface?.release(); reader?.close(); reader = null
+        val st = tv.surfaceTexture ?: return
+        val (rw, rh) = RT[eff()]
+        val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
+        val ps = map.getOutputSizes(SurfaceTexture::class.java).let { a -> a.filter { it.width * rh == it.height * rw && it.width <= 1280 }.maxByOrNull { it.width } ?: a.first() }
+        st.setDefaultBufferSize(ps.width, ps.height); onPreview(ps)
+        val sf = Surface(st); surface = sf
+        val outs = mutableListOf(sf)
+        if (mode == Mode.PHOTO) {
+            val js = psizes(l, eff()).let { it.getOrNull(resIdx) ?: it.firstOrNull() } ?: run { onError("No JPEG size available"); return }
+            val r = ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 2)
+            r.setOnImageAvailableListener({ x ->
+                val im = x.acquireNextImage() ?: return@setOnImageAvailableListener
+                try { val b = im.planes[0].buffer; val a = ByteArray(b.remaining()); b.get(a); onSaved(Storage.saveJpeg(ctx, a), false) }
+                catch (e: Exception) { DebugLog.w("save failed: ${e.message}"); onError("Saving photo failed") } finally { im.close() }
+            }, h)
+            reader = r; outs += r.surface
+        } else if (recording) outs += recorder!!.surface
+        val cfg = outs.map { s -> OutputConfiguration(s).apply { l.physicalId?.let { setPhysicalCameraId(it) } } }
+        try {
+            d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) },
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(s: CameraCaptureSession) {
+                        if (my != gen) return s.close()
+                        sess = s; repeat(); onSession()
+                        if (recording && !recStarted) try { recorder?.start(); recStarted = true; onRecording(true) }
+                        catch (e: Exception) { DebugLog.w("rec start: ${e.message}"); onError("Recording failed to start"); finishRec(true) }
+                    }
+                    override fun onConfigureFailed(s: CameraCaptureSession) { onError("Configuration failed"); if (recording) finishRec(true) }
+                }))
+        } catch (e: Exception) { onError("Session failed: ${e.message}") }
+    }
+
+    private fun crop(l: Lens): Rect {
+        val ar = chars(l).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!
+        val f = (zoom / l.ratio).coerceAtLeast(1f); val w = (ar.width() / f).toInt(); val hh = (ar.height() / f).toInt()
+        return Rect(ar.centerX() - w / 2, ar.centerY() - hh / 2, ar.centerX() + w / 2, ar.centerY() + hh / 2)
+    }
+
+    /** Exposure: manual ISO/shutter if set; else, while recording, exposure is locked at record start and EV scales it. */
+    private fun ae(b: CaptureRequest.Builder, l: Lens) {
+        var iso = 0; var ns = 0L
+        if (isoManual > 0 || shutNs > 0) { iso = if (isoManual > 0) isoManual else lastIso; ns = if (shutNs > 0) shutNs else lastNs }
+        else if (recording && lockNs > 0) {
+            ns = (lockNs * Math.pow(2.0, (ev - lockEv) * evStep.toDouble())).toLong(); iso = lockIso
+            val fr = 1_000_000_000L / wantFps
+            if (ns > fr) { iso = (iso * ns.toDouble() / fr).toInt(); ns = fr }
+        }
+        if (iso > 0 && ns > 0) {
+            b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange(l)?.let { iso.coerceIn(it.lower, it.upper) } ?: iso)
+            b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shutRange(l)?.let { ns.coerceIn(it.lower, it.upper) } ?: ns)
+        } else b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
+    }
+
+    private fun base(b: CaptureRequest.Builder, l: Lens) {
+        val rs = chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray<Range<Int>>()
+        val t = if (mode == Mode.VIDEO) wantFps else 30
+        (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        b.set(CaptureRequest.SCALER_CROP_REGION, crop(l))
+        ae(b, l)
+        b.set(CaptureRequest.CONTROL_AWB_MODE, wbModes(l).getOrElse(wb) { 1 })
+        if (mf && minFocus(l) > 0) { b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus * minFocus(l)) }
+        else {
+            b.set(CaptureRequest.CONTROL_AF_MODE, if (mode == Mode.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            af?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+        }
+        if (stab in stabModes(l)) {
+            if (stab != 1) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, if (stab == 3) 0 else 1)
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (mode == Mode.VIDEO && stab != 0) 1 else 0)
+        }
+    }
+
+    private fun builder(): CaptureRequest.Builder? {
+        val d = dev ?: return null; val l = lens ?: return null; val sf = surface ?: return null
+        return d.createCaptureRequest(if (recording) CameraDevice.TEMPLATE_RECORD else CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(sf); if (recording) addTarget(recorder!!.surface); base(this, l)
+        }
+    }
+
+    private val cb = object : CameraCaptureSession.CaptureCallback() {
+        override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
+            res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
+            res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastNs = it }
+            lastFocusD = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: lastFocusD
+            val n = System.currentTimeMillis()
+            if (n - lastRd > 250) { lastRd = n; onReadout(lastIso, lastNs, lastFocusD) }
+        }
+    }
+
+    private fun repeat() {
+        val s = sess ?: return
+        try { builder()?.let { s.setRepeatingRequest(it.build(), cb, h) } } catch (e: Exception) { DebugLog.w("repeat failed: ${e.message}") }
+    }
+
+    /** nx, ny: tap position normalised within the portrait preview. */
+    fun tap(nx: Float, ny: Float) = h.post {
+        val l = lens ?: return@post; val s = sess ?: return@post; if (mf) return@post
+        val ar = chars(l).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!; val c = crop(l)
+        val (sx, sy) = if (l.front) (1 - ny) to nx else ny to (1 - nx)
+        val x = c.left + sx * c.width(); val y = c.top + sy * c.height(); val hf = ar.width() / 16
+        af = MeteringRectangle((x - hf).toInt().coerceIn(0, ar.width() - 2 * hf), (y - hf).toInt().coerceIn(0, ar.height() - 2 * hf), 2 * hf, 2 * hf, 1000)
+        try {
+            repeat()
+            builder()?.let { b -> b.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START); s.capture(b.build(), null, h) }
+        } catch (e: Exception) { DebugLog.w("tap focus: ${e.message}") }
+    }
+
+    fun capture() = h.post {
+        val s = sess ?: return@post; val d = dev ?: return@post; val l = lens ?: return@post; val r = reader ?: return@post
+        try {
+            val b = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                addTarget(r.surface); base(this, l)
+                set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+            }
+            s.capture(b.build(), null, h)
+        } catch (e: Exception) { DebugLog.w("capture failed: ${e.message}"); onError("Capture failed") }
+    }
+
+    private fun vsize(l: Lens): Size {
+        val want = when (eff()) { 0 -> if (uhd) Size(2880, 2160) else Size(1440, 1080); 2 -> if (uhd) Size(3456, 2160) else Size(1728, 1080); else -> if (uhd) Size(3840, 2160) else Size(1920, 1080) }
+        val ok = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == want.width && it.height == want.height } == true
+        if (!ok) { onError("${want.width}x${want.height} isn't supported on this lens; using 1080p"); return Size(1920, 1080) }
+        return want
+    }
+
+    @Suppress("DEPRECATION")
+    private fun startRec() {
+        val l = lens ?: return
+        try {
+            val uri = Storage.newVideo(ctx); recUri = uri
+            val pfd = ctx.contentResolver.openFileDescriptor(uri, "rw")!!; recPfd = pfd
+            val audio = ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            val vs = vsize(l); val big = vs.height > 1080
+            val mr = MediaRecorder()
+            mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
+            if (audio) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
+            mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4); mr.setOutputFile(pfd.fileDescriptor)
+            mr.setVideoEncoder(if (big) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+            if (audio) { mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); mr.setAudioEncodingBitRate(128000); mr.setAudioSamplingRate(44100) }
+            mr.setVideoSize(vs.width, vs.height); mr.setVideoFrameRate(wantFps)
+            mr.setVideoEncodingBitRate(if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
+            mr.setOrientationHint(rot(l)); mr.prepare()
+            if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
+            recorder = mr; recording = true; startSession()
+        } catch (e: Exception) {
+            DebugLog.w("startRec: ${e.message}"); onError("Can't start recording")
+            recUri?.let { runCatching { ctx.contentResolver.delete(it, null, null) } }
+            recUri = null; recorder?.release(); recorder = null; runCatching { recPfd?.close() }; recPfd = null; recording = false
+        }
+    }
+
+    private fun finishRec(restart: Boolean) {
+        val r = recorder; val u = recUri
+        recording = false; lockNs = 0
+        runCatching { sess?.stopRepeating(); sess?.abortCaptures() }
+        if (recStarted) runCatching { r?.stop() }.onFailure { DebugLog.w("stop failed: ${it.message}") }
+        recStarted = false; r?.release(); recorder = null; runCatching { recPfd?.close() }; recPfd = null; recUri = null
+        u?.let { Storage.done(ctx, it); onSaved(it, true) }
+        onRecording(false)
+        if (restart) startSession()
+    }
+}
