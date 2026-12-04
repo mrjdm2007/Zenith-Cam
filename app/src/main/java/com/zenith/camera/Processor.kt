@@ -20,6 +20,7 @@ import androidx.media3.transformer.Transformer
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
 import kotlin.math.roundToInt
@@ -57,11 +58,14 @@ object Processor {
         val pa = IntArray(w * h); ba.getPixels(pa, 0, w, 0, 0, w, h); ba.recycle()
         val pb = IntArray(w * h); bb.getPixels(pb, 0, w, 0, 0, w, h); bb.recycle()
         val gw = (w + 3) / 4; val gh = (h + 3) / 4; val gain = IntArray(gw * gh)
+        val (adx, ady) = align(pa, pb, w, h)   // handheld shift between the two frames
         for (y in 0 until h) for (x in 0 until w) {
-            val i = y * w + x; val ca = pa[i]; val cb = pb[i]
+            val i = y * w + x; val ca = pa[i]; val cb = pb[(y + ady).coerceIn(0, h - 1) * w + (x + adx).coerceIn(0, w - 1)]
             val ar = toLin[(ca shr 16) and 255]; val ag = toLin[(ca shr 8) and 255]; val ab = toLin[ca and 255]
             val br = toLin[(cb shr 16) and 255] * 4f; val bg = toLin[(cb shr 8) and 255] * 4f; val bl = toLin[cb and 255] * 4f
-            val t = ((0.2126f * ar + 0.7152f * ag + 0.0722f * ab - 0.7f) / 0.28f).coerceIn(0f, 1f); val wt = t * t * (3 - 2 * t)
+            val la = 0.2126f * ar + 0.7152f * ag + 0.0722f * ab; val lb = 0.2126f * br + 0.7152f * bg + 0.0722f * bl
+            val t = ((la - 0.7f) / 0.28f).coerceIn(0f, 1f); var wt = t * t * (3 - 2 * t)
+            if (la < 0.95f && abs(la - lb) > 0.04f + 0.3f * la) wt = 0f   // ghost rejection: frames disagree where A is not clipped, so keep A
             val hr = ar + (br - ar) * wt; val hg = ag + (bg - ag) * wt; val hb = ab + (bl - ab) * wt
             val hl = 0.2126f * hr + 0.7152f * hg + 0.0722f * hb
             val ml = if (hl < 0.8f) hl else 0.8f + 0.2f * (1f - exp(-(hl - 0.8f) * 2f))
@@ -85,6 +89,27 @@ object Processor {
             })
         }
         return Storage.saveJpeg(ctx, jpeg(base))
+    }
+
+    /** Global shift (in pixels) of frame b relative to a, found on a downscaled brightness grid. */
+    private fun align(pa: IntArray, pb: IntArray, w: Int, h: Int): Pair<Int, Int> {
+        val st = 8; val gw = w / st; val gh = h / st
+        if (gw < 32 || gh < 32) return 0 to 0
+        fun small(p: IntArray) = FloatArray(gw * gh) { i -> val c = p[(i / gw * st) * w + (i % gw * st)]; 0.299f * ((c shr 16) and 255) + 0.587f * ((c shr 8) and 255) + 0.114f * (c and 255) + 1f }
+        val a = small(pa); val b = small(pb); val ma = a.average().toFloat(); val mb = b.average().toFloat()
+        var best = Float.MAX_VALUE; var bx = 0; var by = 0
+        for (dy in -6..6) for (dx in -6..6) {
+            var s = 0f; var n = 0
+            for (y in 8 until gh - 8) for (x in 8 until gw - 8) { s += abs(a[y * gw + x] / ma - b[(y + dy) * gw + x + dx] / mb); n++ }
+            if (s / n < best) { best = s / n; bx = dx; by = dy }
+        }
+        return bx * st to by * st
+    }
+
+    /** True if the saved file really carries an Ultra HDR gain map. */
+    fun verifyHdr(ctx: Context, uri: Uri): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return false
+        return runCatching { ctx.contentResolver.openInputStream(uri)!!.use { BitmapFactory.decodeStream(it, null, BitmapFactory.Options().apply { inSampleSize = 8 })!!.hasGainmap() } }.getOrDefault(false)
     }
 
     /** Re-encodes the recorded clip with the Look applied through a colour lookup table, then replaces the original. */

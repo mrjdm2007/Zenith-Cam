@@ -6,20 +6,24 @@ import kotlin.math.abs
 
 /** Colour Looks as one 4x5 colour matrix, so preview, photos and the video LUT all match. */
 object Looks {
-    val names = listOf("Off", "Natural", "Inspired", "Cinematic")
+    val names = listOf("Off", "Natural", "S-Cine", "Nikon", "Lumix", "Cinematic", "B&W", "Golden")
     class Params(var look: Int = 0, var intensity: Float = 1f, var r: Float = 0f, var g: Float = 0f, var b: Float = 0f)
 
     // saturation, contrast, gain r/g/b, offset r/g/b
     private val presets = arrayOf(
         floatArrayOf(),
-        floatArrayOf(1.08f, 1.06f, 1.02f, 1f, 0.98f, 0f, 0f, 0f),
-        floatArrayOf(1.25f, 1.12f, 1.04f, 1f, 0.97f, 3f, 0f, 0f),
-        floatArrayOf(0.90f, 1.20f, 1.06f, 0.99f, 0.94f, -6f, 0f, 10f))
+        floatArrayOf(1f, 1f, 1f, 1f, 1f, 0f, 0f, 0f),                          // Natural: untouched
+        floatArrayOf(0.97f, 1.04f, 1.02f, 1f, 0.98f, 4f, 3f, 4f),              // S-Cine inspired: soft, lifted blacks, gentle warmth
+        floatArrayOf(1.12f, 1.10f, 1.03f, 1.01f, 0.98f, 0f, 0f, 0f),           // Nikon inspired: rich, saturated
+        floatArrayOf(1.05f, 1.12f, 0.99f, 1f, 1.03f, -3f, 0f, 4f),             // Lumix inspired: punchy, slightly cool
+        floatArrayOf(0.90f, 1.20f, 1.06f, 0.99f, 0.94f, -6f, 0f, 10f),         // Cinematic: teal/orange
+        floatArrayOf(0f, 1.15f, 1f, 1f, 1f, 0f, 0f, 0f),                         // Black and white
+        floatArrayOf(1.10f, 1.05f, 1.08f, 1.0f, 0.88f, 6f, 2f, -4f))            // Golden hour
 
     fun matrix(p: Params): ColorMatrix? {
-        if (p.look == 0 && abs(p.r) < 0.01f && abs(p.g) < 0.01f && abs(p.b) < 0.01f) return null
+        if (p.look <= 1 && abs(p.r) < 0.01f && abs(p.g) < 0.01f && abs(p.b) < 0.01f) return null
         val m = ColorMatrix()
-        if (p.look > 0) {
+        if (p.look > 1) {
             val v = presets[p.look]; val o = 128f * (1 - v[1])
             m.postConcat(ColorMatrix().apply { setSaturation(v[0]) })
             m.postConcat(ColorMatrix(floatArrayOf(v[1], 0f, 0f, 0f, o, 0f, v[1], 0f, 0f, o, 0f, 0f, v[1], 0f, o, 0f, 0f, 0f, 1f, 0f)))
@@ -28,7 +32,7 @@ object Looks {
             for (i in 0 until 20) a[i] = id[i] + (a[i] - id[i]) * p.intensity
             m.set(a)
         }
-        m.postConcat(ColorMatrix(floatArrayOf(1 + 0.3f * p.r, 0f, 0f, 0f, 0f, 0f, 1 + 0.3f * p.g, 0f, 0f, 0f, 0f, 0f, 1 + 0.3f * p.b, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
+        m.postConcat(ColorMatrix(floatArrayOf(1 + 1f * p.r, 0f, 0f, 0f, 0f, 0f, 1 + 1f * p.g, 0f, 0f, 0f, 0f, 0f, 1 + 1f * p.b, 0f, 0f, 0f, 0f, 0f, 1f, 0f)))
         return m
     }
 

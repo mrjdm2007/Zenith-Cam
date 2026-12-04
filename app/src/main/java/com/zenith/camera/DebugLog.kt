@@ -10,6 +10,8 @@ import java.util.*
 object DebugLog {
     private var f: File? = null
     fun init(c: Context) { f = File(c.filesDir, "zenith.log").also { if (it.length() > 200_000) it.delete() } }
+    fun tail(c: Context): String = runCatching { File(c.filesDir, "zenith.log").readLines().takeLast(60).joinToString("\n") }.getOrDefault("").ifBlank { "(empty)" }
+    fun clear(c: Context) { runCatching { File(c.filesDir, "zenith.log").delete() } }
     fun w(msg: String) {
         Log.w("Zenith", msg)
         runCatching { f?.appendText("${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(Date())} $msg\n") }

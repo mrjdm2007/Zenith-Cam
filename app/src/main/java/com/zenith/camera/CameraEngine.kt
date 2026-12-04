@@ -22,6 +22,8 @@ import android.util.Range
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import android.os.Build
+import kotlin.math.abs
 
 enum class Mode { PHOTO, VIDEO }
 
@@ -57,6 +59,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     @Volatile var wantFps = 30
     @Volatile var orientation = 0
     @Volatile var look: ColorMatrix? = null
+    @Volatile var previewMax = 1280; @Volatile var jpegQ = 95
+    @Volatile var flash = 0; @Volatile var night = false; @Volatile var antiband = 3   // flash: 0 off, 1 auto, 2 on, 3 torch
+    private var faceAf: MeteringRectangle? = null
     @Volatile var hdr = false
     private var hdrWant = false; private val hdrShots = mutableListOf<ByteArray>()
     @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
@@ -72,6 +77,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     // ---- capability queries (used by the UI) ----
+    /** Microphone level 0..32767 while recording (for the on-screen meter). */
+    fun audioLevel(): Int = if (recording && recStarted) runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0) else 0
     fun supports60(l: Lens): Boolean {
         fun has(id: String) = cm.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 }
         return has(l.logicalId) == true && (l.physicalId?.let { runCatching { has(it) }.getOrNull() } ?: true)
@@ -98,7 +105,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     // ---- setters ----
     @SuppressLint("MissingPermission")
     fun open(l: Lens, z: Float) = h.post {
-        lens = l; zoom = z; af = null; resIdx = 0
+        lens = l; zoom = z; af = null; faceAf = null
         if (devId == l.logicalId && dev != null) startSession() else {
             closeAll(); devId = l.logicalId
             try {
@@ -120,6 +127,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun setFocus(f: Float) { focus = f; h.post { repeat() } }
     fun setStab(s: Int) { stab = s; h.post { repeat() } }
     fun setUhd(b: Boolean) { uhd = b }
+    fun setFlash(f: Int) { flash = f; h.post { repeat() } }
+    fun setNight(b: Boolean) { night = b }
+    fun setAntiband(m: Int) { antiband = m; h.post { repeat() } }
     fun setVertical(v: Boolean) = h.post { if (vertical != v) { vertical = v; if (mode == Mode.VIDEO && !recording) startSession() } }
     fun setRes(i: Int) = h.post { if (!recording) { resIdx = i; startSession() } }
     fun setMode(m: Mode) = h.post { if (!recording) { mode = m; af = null; startSession() } }
@@ -139,7 +149,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val st = tv.surfaceTexture ?: return
         val (rw, rh) = RT[eff()]
         val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
-        val ps = map.getOutputSizes(SurfaceTexture::class.java).let { a -> a.filter { it.width * rh == it.height * rw && it.width <= 1280 }.maxByOrNull { it.width } ?: a.first() }
+        val ps = map.getOutputSizes(SurfaceTexture::class.java).let { a -> a.filter { it.width * rh == it.height * rw && it.width <= previewMax }.maxByOrNull { it.width } ?: a.first() }
         st.setDefaultBufferSize(ps.width, ps.height); onPreview(ps)
         val sf = Surface(st); surface = sf
         val outs = mutableListOf(sf)
@@ -176,7 +186,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             if (hdrShots.size < 2) return
             val n = hdrShots[0]; val u = hdrShots[1]; hdrShots.clear(); hdrWant = false
             Thread {
-                try { onSaved(Processor.hdr(ctx, n, u, lk), false) }
+                try { val hu = Processor.hdr(ctx, n, u, lk); if (Build.VERSION.SDK_INT >= 34 && !Processor.verifyHdr(ctx, hu)) onError("HDR gain map not embedded; saved as fused SDR"); onSaved(hu, false) }
                 catch (e: Throwable) { DebugLog.w("hdr failed: ${e.message}"); onError("HDR failed, saved a normal photo"); runCatching { onSaved(Processor.photo(ctx, n, lk), false) } }
             }.start()
         } else Thread {
@@ -216,11 +226,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         b.set(CaptureRequest.SCALER_CROP_REGION, crop(l))
         ae(b, l)
+        if (chars(l).get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)?.contains(1) == true) b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, 1)
+        if (chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.contains(antiband) == true) b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antiband)
+        if (flash == 3 && g(l, CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
         b.set(CaptureRequest.CONTROL_AWB_MODE, wbModes(l).getOrElse(wb) { 1 })
         if (mf && minFocus(l) > 0) { b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF); b.set(CaptureRequest.LENS_FOCUS_DISTANCE, focus * minFocus(l)) }
         else {
             b.set(CaptureRequest.CONTROL_AF_MODE, if (mode == Mode.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            af?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
+            (af ?: faceAf)?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
         }
         if (stab in stabModes(l)) {
             if (stab != 1) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, if (stab == 3) 0 else 1)
@@ -240,6 +253,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastNs = it }
             lastFocusD = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: lastFocusD
+            if (af == null && !mf) {   // face AF: follow the largest face unless the user tapped
+                val f = res.get(CaptureResult.STATISTICS_FACES)?.maxByOrNull { it.bounds.width() }; val old = faceAf
+                if (f == null) { if (old != null) { faceAf = null; h.post { repeat() } } }
+                else if (old == null || abs(old.rect.centerX() - f.bounds.centerX()) > f.bounds.width() / 2 || abs(old.rect.centerY() - f.bounds.centerY()) > f.bounds.height() / 2) {
+                    val bb = f.bounds; faceAf = MeteringRectangle(bb.left.coerceAtLeast(0), bb.top.coerceAtLeast(0), bb.width(), bb.height(), 800); h.post { repeat() }
+                }
+            }
             val n = System.currentTimeMillis()
             if (n - lastRd > 250) { lastRd = n; onReadout(lastIso, lastNs, lastFocusD) }
         }
@@ -269,9 +289,17 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             fun req(shift: Int) = d.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
                 addTarget(r.surface); base(this, l)
                 if (shift != 0) set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, (ev - shift).coerceIn(evRange.lower, evRange.upper))
-                set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, 95.toByte())
+                if (flash in 1..2 && shift == 0 && g(l, CameraCharacteristics.FLASH_INFO_AVAILABLE) == true)
+                    set(CaptureRequest.CONTROL_AE_MODE, if (flash == 2) CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH else CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH)
+                if (night) {   // night photo: 1 s at ISO 1000 (use a tripod)
+                    val ex = shutRange(l)?.let { 1_000_000_000L.coerceIn(it.lower, it.upper) } ?: 1_000_000_000L
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+                    set(CaptureRequest.SENSOR_SENSITIVITY, isoRange(l)?.let { 1000.coerceIn(it.lower, it.upper) } ?: 1000)
+                    set(CaptureRequest.SENSOR_EXPOSURE_TIME, ex); set(CaptureRequest.SENSOR_FRAME_DURATION, ex)
+                }
+                set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, jpegQ.toByte())
             }.build()
-            if (hdr && isoManual == 0 && shutNs == 0L && evStep > 0f) { hdrShots.clear(); hdrWant = true; s.captureBurst(listOf(req(0), req(Math.round(2f / evStep))), null, h) }
+            if (hdr && !night && isoManual == 0 && shutNs == 0L && evStep > 0f) { hdrShots.clear(); hdrWant = true; s.captureBurst(listOf(req(0), req(Math.round(2f / evStep))), null, h) }
             else s.capture(req(0), null, h)
         } catch (e: Exception) { DebugLog.w("capture failed: ${e.message}"); onError("Capture failed") }
     }
