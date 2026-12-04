@@ -177,7 +177,7 @@ class MainActivity : Activity() {
         listOf(stabBtn, afBtn, aBtn, bBtn, rackBtn).forEach { row2.addView(it) }
         val row3 = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(6), 0, 0) }
         timerBtn = roundBtn("⏱", 40, 13f).apply { setOnClickListener { timerSecs = when (timerSecs) { 0 -> 3; 3 -> 10; else -> 0 }; Prefs.put("timer", timerSecs); text = if (timerSecs == 0) "⏱" else "${timerSecs}s"; setTextColor(if (timerSecs == 0) txt else accent) } }
-        nightBtn = roundBtn("🌙", 40, 13f).apply { setOnClickListener { val on = !engine.night; engine.setNight(on); setTextColor(if (on) accent else txt); alpha = if (on) 1f else 0.7f; toast(if (on) "Night photo: 1 s, ISO 1000 (use a tripod)" else "Night photo off") } }
+        nightBtn = roundBtn("🌙", 40, 13f).apply { setOnClickListener { val on = !engine.night; engine.setNightMode(on); setTextColor(if (on) accent else txt); alpha = if (on) 1f else 0.7f; toast(if (on) "Night photo: 1 s, ISO 1000 (use a tripod)" else "Night photo off") } }
         row3.addView(timerBtn); row3.addView(nightBtn)
         focusRow = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; visibility = View.GONE }
         focusLabel = TextView(this).apply { setTextColor(txt); textSize = 12f; minWidth = dp(76); text = "∞" }
@@ -356,7 +356,7 @@ class MainActivity : Activity() {
         add(settingChip("Preview", { if (engine.previewMax >= 1920) "1080p" else "720p" }) { engine.previewMax = if (engine.previewMax >= 1920) 1280 else 1920; Prefs.put("pv", if (engine.previewMax >= 1920) 1080 else 720); engine.setRes(resIdx) })
         add(settingChip("Haptics", { if (Prefs.int("hap", 1) == 1) "On" else "Off" }) { Prefs.put("hap", 1 - Prefs.int("hap", 1)) })
         val abModes = listOf(3, 1, 2, 0); val abNames = listOf("Auto", "50 Hz", "60 Hz", "Off")
-        add(settingChip("Anti-flicker", { abNames[abModes.indexOf(engine.antiband).coerceAtLeast(0)] }) { engine.setAntiband(abModes[(abModes.indexOf(engine.antiband) + 1) % 4]); Prefs.put("ab", engine.antiband) })
+        add(settingChip("Anti-flicker", { abNames[abModes.indexOf(engine.antiband).coerceAtLeast(0)] }) { engine.setAntibandingMode(abModes[(abModes.indexOf(engine.antiband) + 1) % 4]); Prefs.put("ab", engine.antiband) })
         add(settingChip("Debug log", { "view" }) { AlertDialog.Builder(this).setTitle("Zenith log").setMessage(DebugLog.tail(this)).setPositiveButton("Close", null).setNeutralButton("Clear") { _, _ -> DebugLog.clear(this) }.show() })
         return p
     }
@@ -432,7 +432,7 @@ class MainActivity : Activity() {
     private fun cycleFlash() { flashIdx = (flashIdx + 1) % (if (video) 2 else 3); applyFlash() }
     private fun applyFlash() {
         val f = if (video) (if (flashIdx % 2 == 1) 3 else 0) else flashIdx % 3
-        engine.setFlash(f)
+        engine.setFlashMode(f)
         flashBtn.text = if (video) (if (f == 3) "🔦 on" else "🔦 off") else listOf("⚡ off", "⚡ auto", "⚡ on")[f]
         flashBtn.setTextColor(if (f == 0) txt else accent)
     }
