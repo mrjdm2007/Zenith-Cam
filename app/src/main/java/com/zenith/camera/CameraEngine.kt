@@ -127,9 +127,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun setFocus(f: Float) { focus = f; h.post { repeat() } }
     fun setStab(s: Int) { stab = s; h.post { repeat() } }
     fun setUhd(b: Boolean) { uhd = b }
-    fun setFlash(f: Int) { flash = f; h.post { repeat() } }
-    fun setNight(b: Boolean) { night = b }
-    fun setAntiband(m: Int) { antiband = m; h.post { repeat() } }
+    fun setFlashMode(f: Int) { flash = f; h.post { repeat() } }
+    fun setNightMode(b: Boolean) { night = b }
+    fun setAntibandingMode(m: Int) { antiband = m; h.post { repeat() } }
     fun setVertical(v: Boolean) = h.post { if (vertical != v) { vertical = v; if (mode == Mode.VIDEO && !recording) startSession() } }
     fun setRes(i: Int) = h.post { if (!recording) { resIdx = i; startSession() } }
     fun setMode(m: Mode) = h.post { if (!recording) { mode = m; af = null; startSession() } }
