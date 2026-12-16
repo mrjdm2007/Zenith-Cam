@@ -113,7 +113,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }.getOrDefault(false)
 
     fun setVideoHdr(enabled: Boolean) = h.post {
-        if (!recording && videoHdr != enabled) { videoHdr = enabled; startSession() }
+        if (!recording && videoHdr != enabled) {
+            if (enabled) { preHdrFps = wantFps; preHdrUhd = uhd; wantFps = 30; uhd = false }
+            else { wantFps = preHdrFps; uhd = preHdrUhd }
+            videoHdr = enabled
+            DebugLog.w(if (enabled) "HLG10 video mode: forcing 1920x1080@30" else "HLG10 video mode disabled: restoring ${wantFps}fps")
+            startSession()
+        }
     }
 
     /** Returns a real MediaRecorder output size for the requested standard frame rate. */
@@ -634,6 +640,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun vsize(l: Lens): Size {
+        if (videoHdr) {
+            val hdrSize = Size(1920, 1080)
+            val advertised = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == 1920 && it.height == 1080 } == true
+            if (!advertised) throw IllegalStateException("HLG10 requires an advertised 1920x1080 MediaRecorder stream")
+            return hdrSize
+        }
         // The MediaTek SMVR 120fps stream is exactly 1920x1080.
         // Telephoto 60fps uses the best advertised standard video size, preferring 1080p.
         if (wantFps == 60) {
