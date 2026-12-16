@@ -54,6 +54,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private val RT = listOf(4 to 3, 16 to 9, 16 to 10)
     private var dev: CameraDevice? = null; private var sess: CameraCaptureSession? = null; private var devId: String? = null
     private var surface: Surface? = null; private var reader: ImageReader? = null
+    @Volatile var raw10Enabled = false
     private var recorder: MediaRecorder? = null; private var recPfd: ParcelFileDescriptor? = null; private var recUri: Uri? = null
     private var recStarted = false; private var gen = 0
     // Session replacement is serialized: the next session is not created until the previous
@@ -207,6 +208,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         return a.filter { it.width.toLong() * it.height >= 6_000_000 }.ifEmpty { a.take(1) }
     }
     fun photoSizes(): List<Size> = lens?.let { psizes(it, ratio) } ?: emptyList()
+    fun supportsRaw10(l: Lens): Boolean = Build.VERSION.SDK_INT >= 23 && runCatching {
+        val id = l.physicalId ?: l.logicalId
+        val c = cm.getCameraCharacteristics(id)
+        val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList().orEmpty()
+        val sizes = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(ImageFormat.RAW10).orEmpty()
+        CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW in caps && sizes.isNotEmpty()
+    }.getOrDefault(false)
 
     // ---- setters ----
     @SuppressLint("MissingPermission")
@@ -351,12 +359,25 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val sf = Surface(st); surface = sf
         val outs = mutableListOf(sf)
         if (mode == Mode.PHOTO) {
-            val js = psizes(l, eff()).let { it.getOrNull(resIdx) ?: it.firstOrNull() } ?: run { onError("No JPEG size available"); return }
-            val r = ImageReader.newInstance(js.width, js.height, ImageFormat.JPEG, 3)
+            val rawMode = raw10Enabled && supportsRaw10(l)
+            val photoFormat = if (rawMode) ImageFormat.RAW10 else ImageFormat.JPEG
+            val photoSizes = runCatching { map.getOutputSizes(photoFormat)?.toList().orEmpty() }.getOrDefault(emptyList())
+            val js = photoSizes.filter { it.width * rh == it.height * rw }.maxByOrNull { it.width.toLong() * it.height }
+                ?: photoSizes.maxByOrNull { it.width.toLong() * it.height }
+                ?: run { onError(if (rawMode) "RAW10 output size unavailable" else "No JPEG size available"); return }
+            val r = ImageReader.newInstance(js.width, js.height, photoFormat, 3)
             r.setOnImageAvailableListener({ x ->
                 val im = x.acquireNextImage() ?: return@setOnImageAvailableListener
-                try { val b = im.planes[0].buffer; val a = ByteArray(b.remaining()); b.get(a); onJpeg(a) }
-                catch (e: Exception) { DebugLog.w("read failed: ${e.message}"); onError("Saving photo failed") } finally { im.close() }
+                try {
+                    val plane = im.planes[0]; val buffer = plane.buffer
+                    val bytes = ByteArray(buffer.remaining()); buffer.get(bytes)
+                    if (rawMode) {
+                        val meta = "format=RAW10\\nwidth=${im.width}\\nheight=${im.height}\\nrowStride=${plane.rowStride}\\npixelStride=${plane.pixelStride}\\npacking=Android ImageFormat.RAW10 packed 10-bit Bayer\\n"
+                        val uri = Storage.saveRaw10(ctx, bytes, meta)
+                        DebugLog.w("RAW10 saved: ${im.width}x${im.height} rowStride=${plane.rowStride} pixelStride=${plane.pixelStride} bytes=${bytes.size}")
+                        onSaved(uri, false)
+                    } else onJpeg(bytes)
+                } catch (e: Exception) { DebugLog.w("read failed: ${e.message}"); onError("Saving photo failed") } finally { im.close() }
             }, h)
             reader = r; outs += r.surface
         } else if (recording) outs += recorder!!.surface
@@ -639,9 +660,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     set(CaptureRequest.SENSOR_SENSITIVITY, isoRange(l)?.let { 1000.coerceIn(it.lower, it.upper) } ?: 1000)
                     set(CaptureRequest.SENSOR_EXPOSURE_TIME, ex); set(CaptureRequest.SENSOR_FRAME_DURATION, ex)
                 }
-                set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, jpegQ.toByte())
+                if (!raw10Enabled) { set(CaptureRequest.JPEG_ORIENTATION, rot(l)); set(CaptureRequest.JPEG_QUALITY, jpegQ.toByte()) }
             }.build()
-            if (hdr && !night && isoManual == 0 && shutNs == 0L && evStep > 0f) { hdrShots.clear(); hdrWant = true; s.captureBurst(listOf(req(0), req(Math.round(2f / evStep))), null, h) }
+            if (raw10Enabled) {
+                if (!supportsRaw10(l)) { onError("RAW10 is not exposed by this camera HAL"); return@post }
+                if (hdr || night) onError("RAW10 is a single native sensor frame; HDR/night stacking is unavailable")
+                s.capture(req(0), null, h)
+            } else if (hdr && !night && isoManual == 0 && shutNs == 0L && evStep > 0f) { hdrShots.clear(); hdrWant = true; s.captureBurst(listOf(req(0), req(Math.round(2f / evStep))), null, h) }
             else s.capture(req(0), null, h)
         } catch (e: Exception) { DebugLog.w("capture failed: ${e.message}"); onError("Capture failed") }
     }
