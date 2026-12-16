@@ -523,9 +523,21 @@ class MainActivity : Activity() {
     /** Zenith's video mode is dedicated to the phone's advertised 1080p120 SMVR path. */
     private fun loadFps(l: Lens) {
         ensure120Aspect()
-        if (!supports120Ui(l)) DebugLog.w("120fps requested for lens without advertised 1080p120 support: camera=${l.physicalId ?: l.logicalId}")
-        engine.setFps(120)
-        fpsBtn.text = "120fps"
+        val telephoto = !l.front && l.ratio >= 2.5f
+        val targetFps = if (telephoto) 60 else 120
+        if (telephoto) {
+            val size = engine.supportedVideoSize(l, 60)
+            if (size == null) {
+                DebugLog.w("Telephoto 60fps unavailable: camera=${l.physicalId ?: l.logicalId} AE_FPS=${engine.supportedAeFpsRanges(l)}")
+                toast("Telephoto 60fps is not advertised by this camera")
+            } else {
+                DebugLog.w("Telephoto 60fps available: camera=${l.physicalId ?: l.logicalId} size=${size.width}x${size.height}")
+            }
+        } else if (!supports120Ui(l)) {
+            DebugLog.w("120fps requested for lens without advertised 1080p120 support: camera=${l.physicalId ?: l.logicalId}")
+        }
+        engine.setFps(targetFps)
+        fpsBtn.text = "${targetFps}fps"
         loadLook(l)
     }
     private fun flipCamera() {
