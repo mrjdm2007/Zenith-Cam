@@ -69,6 +69,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var hdrWant = false; private val hdrShots = mutableListOf<ByteArray>()
     @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
     private var lockIso = 0; private var lockNs = 0L; private var lockEv = 0; private var lastRd = 0L
+    // Camera-result timestamps let us distinguish 120fps sensor delivery from a 30fps encoder output.
+    private var smvrSensorFirstNs = 0L
+    private var smvrSensorLastNs = 0L
+    private var smvrSensorFrames = 0L
 
     private fun eff() = if (mode == Mode.VIDEO && vertical) 1 else ratio
     private fun chars(l: Lens) = cm.getCameraCharacteristics(l.logicalId)
@@ -310,7 +314,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val rs = chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray<Range<Int>>()
         val t = if (mode == Mode.VIDEO) wantFps else 30
         (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-        if (mode == Mode.VIDEO && wantFps >= 120) {
+        // Do not activate SMVR on the idle preview request. The vendor mode is applied
+        // only to TEMPLATE_RECORD requests that also target the encoder surface.
+        if (recording && mode == Mode.VIDEO && wantFps >= 120) {
             val size = vsize(l)
             val smvr = supportedSmvrMode(l, size, wantFps)
             if (smvr != null) {
@@ -322,7 +328,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 )
                 b.set(requestKey, intArrayOf(smvr.maxFps, smvr.batchNum))
                 if (probedCameraIds.add("smvr-request-${l.physicalId ?: l.logicalId}")) {
-                    DebugLog.w("SMVR request enabled: camera=${l.physicalId ?: l.logicalId} size=${smvr.size} fps=${smvr.maxFps} batch=${smvr.batchNum} AE=[30,${smvr.maxFps}]")
+                    DebugLog.w("SMVR recording request enabled: camera=${l.physicalId ?: l.logicalId} size=${smvr.size} fps=${smvr.maxFps} batch=${smvr.batchNum} AE=[30,${smvr.maxFps}]")
                 }
             }
         }
@@ -354,6 +360,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastNs = it }
+            if (recording && wantFps >= 120) {
+                val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
+                if (ts > 0L) {
+                    if (smvrSensorFirstNs == 0L) smvrSensorFirstNs = ts
+                    smvrSensorLastNs = ts
+                    smvrSensorFrames++
+                }
+            }
             lastFocusD = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: lastFocusD
             if (af == null && !mf) {   // face AF: follow the largest face unless the user tapped
                 val f = res.get(CaptureResult.STATISTICS_FACES)?.maxByOrNull { it.bounds.width() }; val old = faceAf
@@ -440,6 +454,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setVideoEncodingBitRate(if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
             mr.setOrientationHint(rot(l)); mr.prepare()
             if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
+            smvrSensorFirstNs = 0L; smvrSensorLastNs = 0L; smvrSensorFrames = 0L
             recorder = mr; recording = true; startSession()
         } catch (e: Exception) {
             DebugLog.w("startRec: ${e.message}"); onError("Can't start recording")
@@ -491,6 +506,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
 
     private fun finishRec(restart: Boolean) {
         val r = recorder; val u = recUri
+        if (wantFps >= 120 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
+            val sensorFps = (smvrSensorFrames - 1).toDouble() * 1_000_000_000.0 /
+                (smvrSensorLastNs - smvrSensorFirstNs)
+            DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)}")
+        } else if (wantFps >= 120) {
+            DebugLog.w("SMVR sensor cadence unavailable: frames=$smvrSensorFrames")
+        }
         recording = false; lockNs = 0
         runCatching { sess?.stopRepeating(); sess?.abortCaptures() }
         if (recStarted) runCatching { r?.stop() }.onFailure { DebugLog.w("stop failed: ${it.message}") }
