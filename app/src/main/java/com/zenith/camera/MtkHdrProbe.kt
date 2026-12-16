@@ -13,6 +13,21 @@ import android.os.Build
  */
 object MtkHdrProbe {
     private val hdrName = Regex("hdr|vhdr|10p|dynamic.?range", RegexOption.IGNORE_CASE)
+    // GXVcam's Edge 50 Neo/MT6878 vendor-tag registry and device probe names.
+    private val gxvcamHdrTags = listOf(
+        "com.mediatek.hdrfeature.availableHdrModesVideo",
+        "com.mediatek.hdrfeature.availableVhdrModes",
+        "com.mediatek.hdrfeature.availableChdrModes",
+        "com.mediatek.hdrfeature.hdrMode",
+        "com.mediatek.hdrfeature.SessionParamhdrMode",
+        "com.mediatek.streamingfeature.hdr10pCpuControl",
+        "com.mediatek.streamingfeature.hdr10pEisSupport",
+        "com.mediatek.streamingfeature.hdr10pVssSupport",
+        "com.mediatek.streamingfeature.hdr10pEisMaxSize",
+        "com.mediatek.streamingfeature.hdr10pVssMaxSize",
+        "com.lenovo.moto.control.vhdr_state",
+        "com.lenovo.moto.control.rawhdr_support"
+    )
 
     fun inspect(manager: CameraManager, logicalId: String, physicalId: String? = null): String {
         val ids = linkedSetOf(logicalId)
@@ -37,6 +52,19 @@ object MtkHdrProbe {
             }.ifEmpty { listOf("none exposed") }.joinToString("; ")
         val requestKeys = c.availableCaptureRequestKeys.map { it.name }
             .filter { hdrName.containsMatchIn(it) }.sorted().ifEmpty { listOf("none exposed") }
+        val exposedNames = c.keys.map { it.name }.toSet()
+        val requestNames = c.availableCaptureRequestKeys.map { it.name }.toSet()
+        val sessionNames = if (Build.VERSION.SDK_INT >= 28) runCatching {
+            c.availableSessionKeys.orEmpty().map { it.name }.toSet()
+        }.getOrDefault(emptySet()) else emptySet()
+        val gxvcamTagStatus = gxvcamHdrTags.joinToString("; ") { name ->
+            val scopes = buildList {
+                if (name in exposedNames) add("characteristic")
+                if (name in requestNames) add("request")
+                if (name in sessionNames) add("session")
+            }
+            "$name=${scopes.joinToString("+").ifEmpty { "not-exposed" }}"
+        }
         val sessionKeys = if (Build.VERSION.SDK_INT >= 28) runCatching {
             c.availableSessionKeys.orEmpty().map { it.name }
                 .filter { hdrName.containsMatchIn(it) }.sorted().ifEmpty { listOf("none exposed") }
@@ -44,7 +72,7 @@ object MtkHdrProbe {
         return "HDR probe camera=$id standardDynamicRangeProfiles=[$standardProfiles] " +
             "vendorCharacteristics=[$characteristics] " +
             "vendorRequestKeys=[${requestKeys.joinToString()}] " +
-            "vendorSessionKeys=[${sessionKeys.joinToString()}]"
+            "vendorSessionKeys=[${sessionKeys.joinToString()}] gxvcamHdrTagRegistry=[$gxvcamTagStatus]"
     }
 
     private fun format(value: Any?): String = when (value) {
