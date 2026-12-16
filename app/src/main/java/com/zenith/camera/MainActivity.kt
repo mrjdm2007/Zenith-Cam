@@ -475,7 +475,10 @@ class MainActivity : Activity() {
     }
 
     private fun cur() = if (isFront) engine.front else activeLens
-    private fun supports120Ui(l: Lens): Boolean = engine.supportsHighSpeed(l, android.util.Size(1920, 1080), 120)
+    private fun supports120Ui(l: Lens): Boolean {
+        val size = android.util.Size(1920, 1080)
+        return engine.supportsHighSpeed(l, size, 120) || engine.supportsRegularFps(l, size, 120)
+    }
 
     private fun loadFps(l: Lens) {
         val saved = Prefs.fps(l)
