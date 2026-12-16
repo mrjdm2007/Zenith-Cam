@@ -61,6 +61,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var pendingSessionStart = false
     private var pendingCloseAll = false
     private var pendingOpen: Pair<Lens, Float>? = null
+    private var hfpsRequestLogged = false
     private var smvrFrameDurationSamples = 0L
     private var lens: Lens? = null; private var zoom = 1f; private var ev = 0; private var af: MeteringRectangle? = null
     private var ratio = 0; private var mode = Mode.PHOTO; private var resIdx = 0; private var uhd = false
@@ -188,7 +189,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             startSession()
         } else {
             pendingOpen = l to z
-            closeAll()
+            closeAll(keepPendingOpen = true)
             if (!pendingCloseAll) {
                 val next = pendingOpen
                 pendingOpen = null
@@ -228,6 +229,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 }
                 override fun onClosed(d: CameraDevice) {
                     DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
+                    if (pendingCloseAll && d.id == devId) finishPendingDeviceClose()
                 }
             }, h)
         } catch (e: Exception) { onError("Open failed: ${e.message}") }
@@ -257,9 +259,18 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         reader?.close(); reader = null
     }
 
-    private fun closeAll() {
+    private fun finishPendingDeviceClose() {
+        devId = null
+        pendingCloseAll = false
+        val next = pendingOpen
+        pendingOpen = null
+        if (next != null) openDevice(next.first, next.second)
+    }
+
+    private fun closeAll(keepPendingOpen: Boolean = false) {
         gen++
         pendingSessionStart = false
+        if (!keepPendingOpen) pendingOpen = null
         pendingCloseAll = true
         if (recording) finishRec(false)
         val oldSession = sess
@@ -270,11 +281,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         }
         if (sessionCreating) return
         releaseSessionOutputs()
-        dev?.close(); dev = null; devId = null
-        pendingCloseAll = false
-        val next = pendingOpen
-        pendingOpen = null
-        if (next != null) openDevice(next.first, next.second)
+        val oldDevice = dev
+        if (oldDevice != null) {
+            dev = null
+            oldDevice.close()
+            return // Wait for CameraDevice.onClosed before opening another camera.
+        }
+        finishPendingDeviceClose()
     }
 
     private fun startSession() {
@@ -361,11 +374,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                         sessionClosing = false
                         releaseSessionOutputs()
                                         if (pendingCloseAll) {
-                            dev?.close(); dev = null; devId = null
-                            pendingCloseAll = false
-                            val next = pendingOpen
-                            pendingOpen = null
-                            if (next != null) openDevice(next.first, next.second)
+                            val oldDevice = dev
+                            dev = null
+                            if (oldDevice != null) oldDevice.close() else finishPendingDeviceClose()
                         } else if (pendingSessionStart) {
                             pendingSessionStart = false
                             startSession()
@@ -446,6 +457,21 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
         // Do not activate SMVR on the idle preview request. The vendor mode is applied
         // only to TEMPLATE_RECORD requests that also target the encoder surface.
+        if (recording && mode == Mode.VIDEO && wantFps == 60) {
+            val keyName = "com.mediatek.streamingfeature.hfpsMode"
+            val available = runCatching { chars(l).availableCaptureRequestKeys.any { it.name == keyName } }.getOrDefault(false)
+            if (available) {
+                val hfpsKey = CaptureRequest.Key<Int>(keyName, Int::class.javaObjectType)
+                b.set(hfpsKey, 1)
+                if (!hfpsRequestLogged) {
+                    DebugLog.w("MediaTek HFPS request enabled: camera=${l.physicalId ?: l.logicalId} fps=60 hfpsMode=1")
+                    hfpsRequestLogged = true
+                }
+            } else if (!hfpsRequestLogged) {
+                DebugLog.w("MediaTek HFPS request key unavailable for 60fps: camera=${l.physicalId ?: l.logicalId}")
+                hfpsRequestLogged = true
+            }
+        }
         if (recording && mode == Mode.VIDEO && wantFps >= 120) {
             val size = vsize(l)
             val smvr = supportedSmvrMode(l, size, wantFps)
@@ -496,7 +522,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastNs = it }
-            if (recording && mode == Mode.VIDEO && wantFps >= 120) {
+            if (recording && mode == Mode.VIDEO && wantFps >= 60) {
                 val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
                 if (ts > 0L) {
                     if (smvrSensorFirstNs == 0L) smvrSensorFirstNs = ts
@@ -612,11 +638,11 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             if (audio) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4); mr.setOutputFile(pfd.fileDescriptor)
-            val avc120 = wantFps < 120 || encoderSupports("video/avc", vs, wantFps)
-            val hevc120 = wantFps >= 120 && encoderSupports("video/hevc", vs, wantFps)
-            val useHevc = big || (wantFps >= 120 && !avc120 && hevc120)
-            if (wantFps >= 120) DebugLog.w("SMVR encoder capability: size=${vs.width}x${vs.height} fps=$wantFps AVC=$avc120 HEVC=$hevc120 selected=${if (useHevc) "HEVC" else "AVC"}")
-            if (wantFps >= 120 && !avc120 && !hevc120) DebugLog.w("No advertised MediaCodec encoder supports ${vs.width}x${vs.height}@$wantFps; MediaRecorder may fall back to a lower cadence")
+            val avcSupported = encoderSupports("video/avc", vs, wantFps)
+            val hevcSupported = encoderSupports("video/hevc", vs, wantFps)
+            val useHevc = big || (!avcSupported && hevcSupported)
+            if (wantFps >= 60) DebugLog.w("Video encoder capability: size=${vs.width}x${vs.height} fps=$wantFps AVC=$avcSupported HEVC=$hevcSupported selected=${if (useHevc) "HEVC" else "AVC"}")
+            if (!avcSupported && !hevcSupported) DebugLog.w("No advertised MediaCodec encoder supports ${vs.width}x${vs.height}@$wantFps; MediaRecorder may fail or use a lower cadence")
             mr.setVideoEncoder(if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
             if (audio) { mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); mr.setAudioEncodingBitRate(128000); mr.setAudioSamplingRate(44100) }
             mr.setVideoSize(vs.width, vs.height); mr.setVideoFrameRate(wantFps)
@@ -625,6 +651,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
             smvrSensorFirstNs = 0L; smvrSensorLastNs = 0L; smvrSensorFrames = 0L
             smvrFrameDurationSumNs = 0L; smvrFrameDurationSamples = 0L; smvrFrameDurationMinNs = Long.MAX_VALUE; smvrFrameDurationMaxNs = 0L
+            hfpsRequestLogged = false
             recorder = mr; recording = true; startSession()
         } catch (e: Exception) {
             DebugLog.w("startRec: ${e.message}"); onError("Can't start recording")
@@ -676,14 +703,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
 
     private fun finishRec(restart: Boolean) {
         val r = recorder; val u = recUri
-        if (wantFps >= 120 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
+        if (wantFps >= 60 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
             val sensorFps = (smvrSensorFrames - 1).toDouble() * 1_000_000_000.0 /
                 (smvrSensorLastNs - smvrSensorFirstNs)
             val fdSamples = smvrFrameDurationSamples
             val fdAvg = if (fdSamples > 0L) smvrFrameDurationSumNs / fdSamples else 0L
-            DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)} frameDurationAvgNs=$fdAvg frameDurationMinNs=${if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrFrameDurationMinNs} frameDurationMaxNs=$smvrFrameDurationMaxNs targetFrameDurationNs=${1_000_000_000L / wantFps}")
-        } else if (wantFps >= 120) {
-            DebugLog.w("SMVR sensor cadence unavailable: frames=$smvrSensorFrames")
+            DebugLog.w("High-FPS sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)} frameDurationSamples=$fdSamples frameDurationAvgNs=$fdAvg frameDurationMinNs=${if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrFrameDurationMinNs} frameDurationMaxNs=$smvrFrameDurationMaxNs targetFrameDurationNs=${1_000_000_000L / wantFps}")
+        } else if (wantFps >= 60) {
+            DebugLog.w("High-FPS sensor cadence unavailable: frames=$smvrSensorFrames")
         }
         recording = false; lockNs = 0
         runCatching { sess?.stopRepeating(); sess?.abortCaptures() }
