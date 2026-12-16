@@ -475,10 +475,27 @@ class MainActivity : Activity() {
     }
 
     private fun cur() = if (isFront) engine.front else activeLens
-    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l) }
+    private fun supports120Ui(l: Lens): Boolean = engine.supportsHighSpeed(l, android.util.Size(1920, 1080), 120)
+
+    private fun loadFps(l: Lens) {
+        val saved = Prefs.fps(l)
+        val f = when (saved) {
+            120 -> if (supports120Ui(l)) 120 else 30
+            60 -> if (engine.supports60(l)) 60 else 30
+            else -> saved.coerceIn(24, 30)
+        }
+        engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l)
+    }
     private fun toggleFps() {
         val l = cur() ?: return
-        val n = when (engine.wantFps) { 30 -> if (engine.supports60(l)) 60 else 24; 60 -> 24; else -> 30 }
+        val modes = buildList {
+            add(30)
+            if (engine.supports60(l)) add(60)
+            if (supports120Ui(l)) add(120)
+            add(24)
+        }
+        val index = modes.indexOf(engine.wantFps).takeIf { it >= 0 } ?: 0
+        val n = modes[(index + 1) % modes.size]
         engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
     }
     private fun flipCamera() {
