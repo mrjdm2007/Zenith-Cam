@@ -80,6 +80,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var faceAf: MeteringRectangle? = null
     @Volatile var hdr = false
     @Volatile var videoHdr = false
+    // Preserve the user's ordinary video settings while HDR forces 1080p30.
+    private var preHdrFps = 30
+    private var preHdrUhd = false
     private var hdrWant = false; private val hdrShots = mutableListOf<ByteArray>()
     @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
     private var lockIso = 0; private var lockNs = 0L; private var lockEv = 0; private var lastRd = 0L
