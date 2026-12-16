@@ -30,6 +30,7 @@ enum class Mode { PHOTO, VIDEO }
 /** Camera2 engine: physical lenses, JPEG/video capture, manual exposure + focus, white balance, stabilisation. */
 class CameraEngine(private val ctx: Context, private val tv: TextureView, private val onError: (String) -> Unit) {
     private val cm = ctx.getSystemService(CameraManager::class.java)
+    private val probedCameraIds = mutableSetOf<String>()
     val lenses = LensMapper.map(cm)
     val back get() = lenses.filter { !it.front }
     val front get() = lenses.firstOrNull { it.front }
@@ -79,9 +80,25 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     // ---- capability queries (used by the UI) ----
     /** Microphone level 0..32767 while recording (for the on-screen meter). */
     fun audioLevel(): Int = if (recording && recStarted) runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0) else 0
-    fun supports60(l: Lens): Boolean {
-        fun has(id: String) = cm.getCameraCharacteristics(id).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.any { it.upper >= 60 }
-        return has(l.logicalId) == true && (l.physicalId?.let { runCatching { has(it) }.getOrNull() } ?: true)
+    /** True only when the selected camera advertises an AE FPS range ending at 60. */
+    fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
+
+    /** Standard AE target FPS ranges; distinct from constrained high-speed stream configurations. */
+    fun supportedAeFpsRanges(l: Lens): List<Range<Int>> {
+        val id = l.physicalId ?: l.logicalId
+        return runCatching {
+            cm.getCameraCharacteristics(id)
+                .get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.toList()
+        }.getOrNull().orEmpty()
+    }
+
+    /** Read-only MediaTek HFPS/SMVR and constrained-high-speed diagnostic. */
+    fun probeHighFpsCapabilities(l: Lens): String {
+        val id = l.physicalId ?: l.logicalId
+        val report = MtkHighFpsProbe.inspect(cm, l.logicalId, l.physicalId)
+        if (probedCameraIds.add(id)) report.lineSequence().forEach { DebugLog.w(it) }
+        return report
     }
     fun isoRange(l: Lens): Range<Int>? = g(l, CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
     fun shutRange(l: Lens): Range<Long>? = g(l, CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
@@ -106,6 +123,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     @SuppressLint("MissingPermission")
     fun open(l: Lens, z: Float) = h.post {
         lens = l; zoom = z; af = null; faceAf = null
+        probeHighFpsCapabilities(l)
         if (devId == l.logicalId && dev != null) startSession() else {
             closeAll(); devId = l.logicalId
             try {
