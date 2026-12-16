@@ -150,15 +150,17 @@ class MainActivity : Activity() {
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
-        videoHdrBtn = chip("HLG10").apply { setOnClickListener {
+        videoHdrBtn = chip("HLG10 1080p30").apply { setOnClickListener {
             if (engine.recording) return@setOnClickListener
             val l = cur() ?: return@setOnClickListener
             if (!engine.supportsHlg10(l)) { toast("This camera does not advertise HLG 10-bit video"); return@setOnClickListener }
             videoHdrOn = !videoHdrOn
             engine.setVideoHdr(videoHdrOn)
-            text = if (videoHdrOn) "HLG10 ON" else "HLG10"
+            text = if (videoHdrOn) "HLG10 ON" else "HLG10 1080p30"
             setTextColor(if (videoHdrOn) accent else txt)
-            toast(if (videoHdrOn) "HLG 10-bit enabled; HEVC Main10 required" else "HLG 10-bit off")
+            if (videoHdrOn) { fpsBtn.text = "30fps"; resBtn.text = "1080p" }
+            else cur()?.let { loadFps(it) }
+            toast(if (videoHdrOn) "HLG 10-bit video: 1080p at 30fps" else "HLG 10-bit off")
         } }
         flashBtn = chip("⚡ off").apply { setOnClickListener { cycleFlash() } }
         listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
@@ -534,12 +536,14 @@ class MainActivity : Activity() {
     private fun loadFps(l: Lens) {
         ensure120Aspect()
         val telephoto = !l.front && l.ratio >= 2.5f
-        val targetFps = if (telephoto) 60 else 120
+        val targetFps = if (videoHdrOn) 30 else if (telephoto) 60 else 120
         if (videoHdrOn && !engine.supportsHlg10(l)) {
-            videoHdrOn = false; engine.setVideoHdr(false); videoHdrBtn.text = "HLG10"; videoHdrBtn.setTextColor(txt)
+            videoHdrOn = false; engine.setVideoHdr(false); videoHdrBtn.text = "HLG10 1080p30"; videoHdrBtn.setTextColor(txt)
             toast("HLG 10-bit is unavailable on this lens")
         }
-        if (telephoto) {
+        if (videoHdrOn) {
+            fpsBtn.text = "30fps"; resBtn.text = "1080p"
+        } else if (telephoto) {
             val size = engine.supportedVideoSize(l, 60)
             if (size == null) {
                 DebugLog.w("Telephoto 60fps unavailable: camera=${l.physicalId ?: l.logicalId} AE_FPS=${engine.supportedAeFpsRanges(l)}")
