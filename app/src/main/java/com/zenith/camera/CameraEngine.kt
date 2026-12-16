@@ -432,9 +432,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 // Constrained high-speed sessions require the exact advertised stream size/range.
                 d.createConstrainedHighSpeedCaptureSession(outs, callback, h)
             } else {
-                val cfg = outs.map { s -> OutputConfiguration(s).apply {
+                val cfg = outs.map { outputSurface -> OutputConfiguration(outputSurface).apply {
                     l.physicalId?.let { setPhysicalCameraId(it) }
-                    if (useHlg10 && Build.VERSION.SDK_INT >= 33) setDynamicRangeProfile(DynamicRangeProfiles.HLG10)
+                    // Keep the TextureView preview SDR; only the encoder input surface is HLG10.
+                    // Applying HLG10 to the preview SurfaceTexture can make mixed-output
+                    // session configurations fail on devices whose preview path is SDR-only.
+                    if (useHlg10 && Build.VERSION.SDK_INT >= 33 && outputSurface === recorder?.surface) {
+                        setDynamicRangeProfile(DynamicRangeProfiles.HLG10)
+                    }
                 } }
                 d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) }, callback))
             }
