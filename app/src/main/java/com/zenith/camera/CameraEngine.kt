@@ -91,6 +91,20 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         size in map.highSpeedVideoSizes && map.getHighSpeedVideoFpsRangesFor(size).any { it.lower == fps && it.upper == fps }
     }.getOrDefault(false)
 
+    /**
+     * Some HALs expose 120fps as an ordinary AE target range rather than a
+     * constrained-high-speed configuration. Only permit this fallback when
+     * both the exact AE range and the 1920x1080 MediaRecorder stream are advertised.
+     */
+    fun supportsRegularFps(l: Lens, size: Size, fps: Int): Boolean = runCatching {
+        val ae120 = supportedAeFpsRanges(l).any { it.upper == fps }
+        val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching false
+        val recorderSize = map.getOutputSizes(MediaRecorder::class.java)?.any {
+            it.width == size.width && it.height == size.height
+        } == true
+        ae120 && recorderSize
+    }.getOrDefault(false)
+
     fun highSpeedModes(l: Lens): List<Pair<Size, Range<Int>>> = runCatching {
         val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching emptyList()
         map.highSpeedVideoSizes.flatMap { size ->
@@ -198,9 +212,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         } else if (recording) outs += recorder!!.surface
         val highSpeedSize = if (mode == Mode.VIDEO && wantFps >= 120) vsize(l) else null
         val useHighSpeed = highSpeedSize != null && supportsHighSpeed(l, highSpeedSize, wantFps)
-        if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed) {
-            DebugLog.w("High-speed request unavailable: camera=${l.physicalId ?: l.logicalId} size=${highSpeedSize} fps=$wantFps; refusing to label regular capture as high-speed")
-            onError("The selected camera does not advertise this high-speed mode")
+        val useRegularHighFps = mode == Mode.VIDEO && wantFps >= 120 &&
+            supportsRegularFps(l, highSpeedSize ?: vsize(l), wantFps)
+        if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed && !useRegularHighFps) {
+            DebugLog.w("120fps unavailable: camera=${l.physicalId ?: l.logicalId} size=${highSpeedSize} " +
+                "AE_FPS=${supportedAeFpsRanges(l)} constrainedHighSpeed=$useHighSpeed; refusing false 120fps")
+            onError("This camera does not advertise a usable 120fps mode")
             if (recording) finishRec(false)
             return
         }
