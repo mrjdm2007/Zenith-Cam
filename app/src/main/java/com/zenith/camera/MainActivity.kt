@@ -364,7 +364,7 @@ class MainActivity : Activity() {
                 setTextIsSelectable(true); typeface = Typeface.MONOSPACE
             }
             val scroll = ScrollView(this).apply {
-                addView(logText, ScrollView.LayoutParams(M, W))
+                addView(logText, ViewGroup.LayoutParams(M, W))
                 layoutParams = LinearLayout.LayoutParams(M, dp(360))
             }
             val actions = LinearLayout(this).apply { gravity = Gravity.END; orientation = LinearLayout.HORIZONTAL }
