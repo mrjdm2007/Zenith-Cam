@@ -85,6 +85,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     /** True only when the selected camera advertises an AE FPS range ending at 60. */
     fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
 
+    /** Exact MediaTek SMVR tuple advertised by this camera for the requested stream. */
+    fun supportedSmvrMode(l: Lens, size: Size, fps: Int): MtkSmvrMode? =
+        MtkHighFpsProbe.findSmvrMode(cm, l.physicalId ?: l.logicalId, size, fps)
+
     /** Exact constrained-high-speed mode advertised by the camera HAL. */
     fun supportsHighSpeed(l: Lens, size: Size, fps: Int): Boolean = runCatching {
         val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching false
@@ -158,8 +162,18 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             try {
                 cm.openCamera(l.logicalId, object : CameraDevice.StateCallback() {
                     override fun onOpened(d: CameraDevice) { dev = d; startSession() }
-                    override fun onDisconnected(d: CameraDevice) { d.close(); dev = null }
-                    override fun onError(d: CameraDevice, e: Int) { d.close(); dev = null; onError("Camera error $e") }
+                    override fun onDisconnected(d: CameraDevice) {
+                        DebugLog.w("CameraDevice disconnected: id=${d.id} generation=$gen")
+                        d.close(); if (dev === d) dev = null
+                        onError("Camera disconnected (see Zenith log)")
+                    }
+                    override fun onError(d: CameraDevice, e: Int) {
+                        DebugLog.w("CameraDevice error: id=${d.id} code=$e generation=$gen")
+                        d.close(); if (dev === d) dev = null; onError("Camera error $e")
+                    }
+                    override fun onClosed(d: CameraDevice) {
+                        DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
+                    }
                 }, h)
             } catch (e: Exception) { onError("Open failed: ${e.message}") }
         }
@@ -214,7 +228,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val useHighSpeed = highSpeedSize != null && supportsHighSpeed(l, highSpeedSize, wantFps)
         val useRegularHighFps = mode == Mode.VIDEO && wantFps >= 120 &&
             supportsRegularFps(l, highSpeedSize ?: vsize(l), wantFps)
-        if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed && !useRegularHighFps) {
+        val smvr = if (mode == Mode.VIDEO && wantFps >= 120)
+            supportedSmvrMode(l, highSpeedSize ?: vsize(l), wantFps) else null
+        val useMtkSmvr = smvr != null && !useHighSpeed && !useRegularHighFps
+        if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed && !useRegularHighFps && !useMtkSmvr) {
             DebugLog.w("120fps unavailable: camera=${l.physicalId ?: l.logicalId} size=${highSpeedSize} " +
                 "AE_FPS=${supportedAeFpsRanges(l)} constrainedHighSpeed=$useHighSpeed; refusing false 120fps")
             onError("This camera does not advertise a usable 120fps mode")
@@ -222,14 +239,20 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             return
         }
         try {
+            DebugLog.w("Session create: camera=${l.logicalId} physical=${l.physicalId} mode=$mode fps=$wantFps " +
+                "outputs=${outs.size} constrained=$useHighSpeed regular120=$useRegularHighFps smvr=$smvr")
             val callback = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
+                        DebugLog.w("Session configured: camera=${l.logicalId} fps=$wantFps smvr=$useMtkSmvr")
                         if (my != gen) return s.close()
                         sess = s; repeat(); onSession()
                         if (recording && !recStarted) try { recorder?.start(); recStarted = true; onRecording(true) }
                         catch (e: Exception) { DebugLog.w("rec start: ${e.message}"); onError("Recording failed to start"); finishRec(true) }
                     }
-                    override fun onConfigureFailed(s: CameraCaptureSession) { onError("Configuration failed"); if (recording) finishRec(true) }
+                    override fun onConfigureFailed(s: CameraCaptureSession) {
+                        DebugLog.w("Session configure failed: camera=${l.logicalId} fps=$wantFps smvr=$smvr outputs=${outs.size}")
+                        onError("Configuration failed"); if (recording) finishRec(true)
+                    }
                 }
             if (useHighSpeed) {
                 // Constrained high-speed sessions require the exact advertised stream size/range.
@@ -287,6 +310,22 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val rs = chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray<Range<Int>>()
         val t = if (mode == Mode.VIDEO) wantFps else 30
         (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
+        if (mode == Mode.VIDEO && wantFps >= 120) {
+            val size = vsize(l)
+            val smvr = supportedSmvrMode(l, size, wantFps)
+            if (smvr != null) {
+                // Motorola's stock Camera uses an AE range of [30, maxFps] for SMVR
+                // and sets the vendor request value to [maxFps, customBatchNum].
+                b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, Range(30, smvr.maxFps))
+                val requestKey = CaptureRequest.Key<IntArray>(
+                    MtkHighFpsProbe.SMVR_REQUEST_KEY, IntArray::class.java
+                )
+                b.set(requestKey, intArrayOf(smvr.maxFps, smvr.batchNum))
+                if (probedCameraIds.add("smvr-request-${l.physicalId ?: l.logicalId}")) {
+                    DebugLog.w("SMVR request enabled: camera=${l.physicalId ?: l.logicalId} size=${smvr.size} fps=${smvr.maxFps} batch=${smvr.batchNum} AE=[30,${smvr.maxFps}]")
+                }
+            }
+        }
         b.set(CaptureRequest.SCALER_CROP_REGION, crop(l))
         ae(b, l)
         if (chars(l).get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)?.contains(1) == true) b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, 1)
