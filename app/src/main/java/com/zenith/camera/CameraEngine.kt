@@ -54,6 +54,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var surface: Surface? = null; private var reader: ImageReader? = null
     private var recorder: MediaRecorder? = null; private var recPfd: ParcelFileDescriptor? = null; private var recUri: Uri? = null
     private var recStarted = false; private var gen = 0
+    // Session replacement is serialized: the next session is not created until the previous
+    // session reports onClosed, avoiding overlapping camera-HAL configurations.
+    private var sessionCreating = false
+    private var sessionClosing = false
+    private var pendingSessionStart = false
+    private var pendingCloseAll = false
     private var lens: Lens? = null; private var zoom = 1f; private var ev = 0; private var af: MeteringRectangle? = null
     private var ratio = 0; private var mode = Mode.PHOTO; private var resIdx = 0; private var uhd = false
     private var isoManual = 0; private var shutNs = 0L; private var wb = 0; private var mf = false; private var focus = 0f
@@ -92,6 +98,17 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun audioLevel(): Int = if (recording && recStarted) runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0) else 0
     /** True only when the selected camera advertises an AE FPS range ending at 60. */
     fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
+
+    /** Returns a real MediaRecorder output size for the requested standard frame rate. */
+    fun supportedVideoSize(l: Lens, fps: Int): Size? {
+        if (supportedAeFpsRanges(l).none { it.upper == fps }) return null
+        val outputs = runCatching {
+            g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                ?.getOutputSizes(MediaRecorder::class.java)?.toSet().orEmpty()
+        }.getOrDefault(emptySet())
+        return listOf(Size(1920, 1080), Size(1280, 720))
+            .firstOrNull { it in outputs }
+    }
 
     /** Exact MediaTek SMVR tuple advertised by this camera for the requested stream. */
     fun supportedSmvrMode(l: Lens, size: Size, fps: Int): MtkSmvrMode? =
@@ -165,19 +182,36 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun open(l: Lens, z: Float) = h.post {
         lens = l; zoom = z; af = null; faceAf = null
         probeHighFpsCapabilities(l)
-        if (devId == l.logicalId && dev != null) startSession() else {
-            closeAll(); devId = l.logicalId
+        if (devId == l.logicalId && dev != null) {
+            startSession()
+        } else {
+            closeAll()
+            devId = l.logicalId
+            val openGeneration = gen
             try {
                 cm.openCamera(l.logicalId, object : CameraDevice.StateCallback() {
-                    override fun onOpened(d: CameraDevice) { dev = d; startSession() }
+                    override fun onOpened(d: CameraDevice) {
+                        if (openGeneration != gen || devId != d.id) {
+                            DebugLog.w("Ignoring stale camera open: id=${d.id} openGeneration=$openGeneration currentGeneration=$gen")
+                            d.close(); return
+                        }
+                        dev = d
+                        DebugLog.w("CameraDevice opened: id=${d.id} generation=$gen")
+                        startSession()
+                    }
                     override fun onDisconnected(d: CameraDevice) {
                         DebugLog.w("CameraDevice disconnected: id=${d.id} generation=$gen")
-                        d.close(); if (dev === d) dev = null
+                        if (dev === d) {
+                            dev = null
+                            sess?.let { sessionClosing = true; it.close() }
+                        }
+                        d.close()
                         onError("Camera disconnected (see Zenith log)")
                     }
                     override fun onError(d: CameraDevice, e: Int) {
                         DebugLog.w("CameraDevice error: id=${d.id} code=$e generation=$gen")
-                        d.close(); if (dev === d) dev = null; onError("Camera error $e")
+                        if (dev === d) dev = null
+                        d.close(); onError("Camera error $e")
                     }
                     override fun onClosed(d: CameraDevice) {
                         DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
@@ -206,15 +240,44 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun close() = h.post { closeAll() }
     fun toggleRecord() = h.post { if (recording) finishRec(true) else if (mode == Mode.VIDEO) startRec() }
 
+    private fun releaseSessionOutputs() {
+        surface?.release(); surface = null
+        reader?.close(); reader = null
+    }
+
     private fun closeAll() {
-        gen++; if (recording) finishRec(false)
-        sess?.close(); dev?.close(); surface?.release(); reader?.close()
-        sess = null; dev = null; surface = null; reader = null; devId = null
+        gen++
+        pendingSessionStart = false
+        pendingCloseAll = true
+        if (recording) finishRec(false)
+        val oldSession = sess
+        if (oldSession != null) {
+            sessionClosing = true
+            oldSession.close()
+            return
+        }
+        if (sessionCreating) return
+        releaseSessionOutputs()
+        dev?.close(); dev = null; devId = null
+        pendingCloseAll = false
     }
 
     private fun startSession() {
+        if (sessionClosing) { pendingSessionStart = true; return }
+        if (sessionCreating) {
+            pendingSessionStart = true
+            gen++ // invalidate the in-flight configuration; its callback will close it.
+            return
+        }
+        val existing = sess
+        if (existing != null) {
+            pendingSessionStart = true
+            sessionClosing = true
+            existing.close()
+            return
+        }
         val d = dev ?: return; val l = lens ?: return; val my = ++gen
-        sess?.close(); sess = null; surface?.release(); reader?.close(); reader = null
+        releaseSessionOutputs()
         val st = tv.surfaceTexture ?: return
         val (rw, rh) = RT[eff()]
         val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)!!
@@ -233,6 +296,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             reader = r; outs += r.surface
         } else if (recording) outs += recorder!!.surface
         val highSpeedSize = if (mode == Mode.VIDEO && wantFps >= 120) vsize(l) else null
+        if (mode == Mode.VIDEO && wantFps == 60 && supportedVideoSize(l, 60) == null) {
+            DebugLog.w("60fps unavailable: camera=${l.physicalId ?: l.logicalId} AE_FPS=${supportedAeFpsRanges(l)} recorderSizes=none")
+            onError("This lens does not advertise a usable 60fps video mode")
+            if (recording) finishRec(false)
+            return
+        }
         val useHighSpeed = highSpeedSize != null && supportsHighSpeed(l, highSpeedSize, wantFps)
         val useRegularHighFps = mode == Mode.VIDEO && wantFps >= 120 &&
             supportsRegularFps(l, highSpeedSize ?: vsize(l), wantFps)
@@ -249,17 +318,40 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         try {
             DebugLog.w("Session create: camera=${l.logicalId} physical=${l.physicalId} mode=$mode fps=$wantFps " +
                 "outputs=${outs.size} constrained=$useHighSpeed regular120=$useRegularHighFps smvr=$smvr")
+            sessionCreating = true
             val callback = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
-                        DebugLog.w("Session configured: camera=${l.logicalId} fps=$wantFps smvr=$useMtkSmvr")
-                        if (my != gen) return s.close()
+                        sessionCreating = false
+                        DebugLog.w("Session configured: camera=${l.logicalId} fps=$wantFps smvr=$useMtkSmvr generation=$my currentGeneration=$gen")
+                        if (my != gen || dev !== d || pendingCloseAll) {
+                            DebugLog.w("Closing stale configured session: generation=$my currentGeneration=$gen")
+                            sessionClosing = true
+                            s.close()
+                            return
+                        }
                         sess = s; repeat(); onSession()
                         if (recording && !recStarted) try { recorder?.start(); recStarted = true; onRecording(true) }
                         catch (e: Exception) { DebugLog.w("rec start: ${e.message}"); onError("Recording failed to start"); finishRec(true) }
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) {
-                        DebugLog.w("Session configure failed: camera=${l.logicalId} fps=$wantFps smvr=$smvr outputs=${outs.size}")
+                        sessionCreating = false
+                        DebugLog.w("Session configure failed: camera=${l.logicalId} fps=$wantFps smvr=$smvr outputs=${outs.size} generation=$my")
+                        sessionClosing = true
+                        s.close()
                         onError("Configuration failed"); if (recording) finishRec(true)
+                    }
+                    override fun onClosed(s: CameraCaptureSession) {
+                        DebugLog.w("Session closed: camera=${l.logicalId} generation=$my")
+                        if (sess === s) sess = null
+                        sessionClosing = false
+                        releaseSessionOutputs()
+                        if (pendingCloseAll) {
+                            dev?.close(); dev = null; devId = null
+                            pendingCloseAll = false
+                        } else if (pendingSessionStart) {
+                            pendingSessionStart = false
+                            startSession()
+                        }
                     }
                 }
             if (useHighSpeed) {
@@ -269,7 +361,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 val cfg = outs.map { s -> OutputConfiguration(s).apply { l.physicalId?.let { setPhysicalCameraId(it) } } }
                 d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) }, callback))
             }
-        } catch (e: Exception) { onError("Session failed: ${e.message}"); DebugLog.w("session create failed: ${e.message}") }
+        } catch (e: Exception) {
+            sessionCreating = false
+            DebugLog.w("Session create exception: ${e.javaClass.simpleName}: ${e.message} generation=$my")
+            onError("Session failed: ${e.message}")
+            if (pendingSessionStart) { pendingSessionStart = false; startSession() }
+        }
     }
 
     /** Photos get the Look baked in; HDR combines the normal and under-exposed frames (Ultra HDR on Android 14+). */
@@ -307,9 +404,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             val fr = 1_000_000_000L / wantFps
             if (ns > fr) { iso = (iso * ns.toDouble() / fr).toInt(); ns = fr }
         }
+        val highFpsIntervalNs = if (recording && mode == Mode.VIDEO && wantFps >= 120) 1_000_000_000L / wantFps else 0L
+        if (highFpsIntervalNs > 0L) {
+            // Request the target cadence independently of manual/automatic exposure.
+            // CaptureResult.SENSOR_FRAME_DURATION below verifies what the HAL actually applies.
+            b.set(CaptureRequest.SENSOR_FRAME_DURATION, highFpsIntervalNs)
+        }
         if (iso > 0 && ns > 0) {
-            // A manual exposure lock alone does not force the sensor to advance at 120fps.
-            val smvrIntervalNs = if (recording && mode == Mode.VIDEO && wantFps >= 120) 1_000_000_000L / wantFps else 0L
+            val smvrIntervalNs = highFpsIntervalNs
             if (smvrIntervalNs > 0L && ns > smvrIntervalNs) {
                 iso = (iso.toDouble() * ns.toDouble() / smvrIntervalNs).toInt()
                 ns = smvrIntervalNs
@@ -317,7 +419,6 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange(l)?.let { iso.coerceIn(it.lower, it.upper) } ?: iso)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shutRange(l)?.let { ns.coerceIn(it.lower, it.upper) } ?: ns)
-            if (smvrIntervalNs > 0L) b.set(CaptureRequest.SENSOR_FRAME_DURATION, smvrIntervalNs)
         } else b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
     }
 
@@ -377,7 +478,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         override fun onCaptureCompleted(s: CameraCaptureSession, r: CaptureRequest, res: TotalCaptureResult) {
             res.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastIso = it }
             res.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastNs = it }
-            if (recording && wantFps >= 120) {
+            if (recording && mode == Mode.VIDEO && wantFps >= 120) {
                 val ts = res.get(CaptureResult.SENSOR_TIMESTAMP) ?: 0L
                 if (ts > 0L) {
                     if (smvrSensorFirstNs == 0L) smvrSensorFirstNs = ts
@@ -453,8 +554,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun vsize(l: Lens): Size {
-        // The advertised MediaTek SMVR 120fps mode is specifically 1920x1080.
-        // Never let the ordinary aspect-ratio selector substitute 1440x1080 or 1728x1080.
+        // The MediaTek SMVR 120fps stream is exactly 1920x1080.
+        // Telephoto 60fps uses the best advertised standard video size, preferring 1080p.
+        if (wantFps == 60) {
+            val size = supportedVideoSize(l, 60)
+            if (size != null) return size
+            onError("60fps is not advertised for this lens")
+            return Size(1920, 1080)
+        }
         val want = if (wantFps >= 120) Size(1920, 1080) else when (eff()) { 0 -> if (uhd) Size(2880, 2160) else Size(1440, 1080); 2 -> if (uhd) Size(3456, 2160) else Size(1728, 1080); else -> if (uhd) Size(3840, 2160) else Size(1920, 1080) }
         val ok = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == want.width && it.height == want.height } == true
         if (!ok) { onError("${want.width}x${want.height} isn't supported on this lens; using 1080p"); return Size(1920, 1080) }
@@ -553,7 +660,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         if (wantFps >= 120 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
             val sensorFps = (smvrSensorFrames - 1).toDouble() * 1_000_000_000.0 /
                 (smvrSensorLastNs - smvrSensorFirstNs)
-            val fdAvg = if (smvrSensorFrames > 0L) smvrFrameDurationSumNs / smvrSensorFrames else 0L
+            val fdSamples = if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrSensorFrames
+            val fdAvg = if (fdSamples > 0L) smvrFrameDurationSumNs / fdSamples else 0L
             DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)} frameDurationAvgNs=$fdAvg frameDurationMinNs=${if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrFrameDurationMinNs} frameDurationMaxNs=$smvrFrameDurationMaxNs targetFrameDurationNs=${1_000_000_000L / wantFps}")
         } else if (wantFps >= 120) {
             DebugLog.w("SMVR sensor cadence unavailable: frames=$smvrSensorFrames")
