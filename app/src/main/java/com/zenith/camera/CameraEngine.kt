@@ -453,7 +453,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun vsize(l: Lens): Size {
-        val want = when (eff()) { 0 -> if (uhd) Size(2880, 2160) else Size(1440, 1080); 2 -> if (uhd) Size(3456, 2160) else Size(1728, 1080); else -> if (uhd) Size(3840, 2160) else Size(1920, 1080) }
+        // The advertised MediaTek SMVR 120fps mode is specifically 1920x1080.
+        // Never let the ordinary aspect-ratio selector substitute 1440x1080 or 1728x1080.
+        val want = if (wantFps >= 120) Size(1920, 1080) else when (eff()) { 0 -> if (uhd) Size(2880, 2160) else Size(1440, 1080); 2 -> if (uhd) Size(3456, 2160) else Size(1728, 1080); else -> if (uhd) Size(3840, 2160) else Size(1920, 1080) }
         val ok = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == want.width && it.height == want.height } == true
         if (!ok) { onError("${want.width}x${want.height} isn't supported on this lens; using 1080p"); return Size(1920, 1080) }
         return want
