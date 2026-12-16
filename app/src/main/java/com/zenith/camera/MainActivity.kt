@@ -67,6 +67,7 @@ class MainActivity : Activity() {
         Prefs.init(this); DebugLog.init(this)
         tv = TextureView(this)
         engine = CameraEngine(this, tv) { m -> DebugLog.w(m); runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() } }
+        engine.raw10Enabled = Prefs.int("raw10", 0) == 1
         minZ = engine.back.firstOrNull()?.ratio ?: 1f
         maxZ = ((engine.back.lastOrNull()?.ratio ?: 1f) * 4f).coerceIn(2f, 10f)
         adjProg[0] = -engine.evRange.lower
