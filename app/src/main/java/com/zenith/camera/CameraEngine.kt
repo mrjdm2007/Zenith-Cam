@@ -60,6 +60,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var sessionClosing = false
     private var pendingSessionStart = false
     private var pendingCloseAll = false
+    private var pendingOpen: Pair<Lens, Float>? = null
+    private var smvrFrameDurationSamples = 0L
     private var lens: Lens? = null; private var zoom = 1f; private var ev = 0; private var af: MeteringRectangle? = null
     private var ratio = 0; private var mode = Mode.PHOTO; private var resIdx = 0; private var uhd = false
     private var isoManual = 0; private var shutNs = 0L; private var wb = 0; private var mf = false; private var focus = 0f
@@ -185,40 +187,50 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         if (devId == l.logicalId && dev != null) {
             startSession()
         } else {
+            pendingOpen = l to z
             closeAll()
-            devId = l.logicalId
-            val openGeneration = gen
-            try {
-                cm.openCamera(l.logicalId, object : CameraDevice.StateCallback() {
-                    override fun onOpened(d: CameraDevice) {
-                        if (openGeneration != gen || devId != d.id) {
-                            DebugLog.w("Ignoring stale camera open: id=${d.id} openGeneration=$openGeneration currentGeneration=$gen")
-                            d.close(); return
-                        }
-                        dev = d
-                        DebugLog.w("CameraDevice opened: id=${d.id} generation=$gen")
-                        startSession()
-                    }
-                    override fun onDisconnected(d: CameraDevice) {
-                        DebugLog.w("CameraDevice disconnected: id=${d.id} generation=$gen")
-                        if (dev === d) {
-                            dev = null
-                            sess?.let { sessionClosing = true; it.close() }
-                        }
-                        d.close()
-                        onError("Camera disconnected (see Zenith log)")
-                    }
-                    override fun onError(d: CameraDevice, e: Int) {
-                        DebugLog.w("CameraDevice error: id=${d.id} code=$e generation=$gen")
-                        if (dev === d) dev = null
-                        d.close(); onError("Camera error $e")
-                    }
-                    override fun onClosed(d: CameraDevice) {
-                        DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
-                    }
-                }, h)
-            } catch (e: Exception) { onError("Open failed: ${e.message}") }
+            if (!pendingCloseAll) {
+                val next = pendingOpen
+                pendingOpen = null
+                if (next != null) openDevice(next.first, next.second)
+            }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun openDevice(l: Lens, z: Float) {
+        lens = l; zoom = z; devId = l.logicalId
+        val openGeneration = gen
+        try {
+            cm.openCamera(l.logicalId, object : CameraDevice.StateCallback() {
+                override fun onOpened(d: CameraDevice) {
+                    if (openGeneration != gen || devId != d.id || pendingCloseAll) {
+                        DebugLog.w("Ignoring stale camera open: id=${d.id} openGeneration=$openGeneration currentGeneration=$gen")
+                        d.close(); return
+                    }
+                    dev = d
+                    DebugLog.w("CameraDevice opened: id=${d.id} generation=$gen")
+                    startSession()
+                }
+                override fun onDisconnected(d: CameraDevice) {
+                    DebugLog.w("CameraDevice disconnected: id=${d.id} generation=$gen")
+                    if (dev === d) {
+                        dev = null
+                        sess?.let { sessionClosing = true; it.close() }
+                    }
+                    d.close()
+                    onError("Camera disconnected (see Zenith log)")
+                }
+                override fun onError(d: CameraDevice, e: Int) {
+                    DebugLog.w("CameraDevice error: id=${d.id} code=$e generation=$gen")
+                    if (dev === d) dev = null
+                    d.close(); onError("Camera error $e")
+                }
+                override fun onClosed(d: CameraDevice) {
+                    DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
+                }
+            }, h)
+        } catch (e: Exception) { onError("Open failed: ${e.message}") }
     }
     fun setZoom(z: Float) = h.post { zoom = z; repeat() }
     fun setFps(f: Int) = h.post { wantFps = f; repeat() }
@@ -260,6 +272,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         releaseSessionOutputs()
         dev?.close(); dev = null; devId = null
         pendingCloseAll = false
+        val next = pendingOpen
+        pendingOpen = null
+        if (next != null) openDevice(next.first, next.second)
     }
 
     private fun startSession() {
@@ -345,9 +360,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                         if (sess === s) sess = null
                         sessionClosing = false
                         releaseSessionOutputs()
-                        if (pendingCloseAll) {
+                                        if (pendingCloseAll) {
                             dev?.close(); dev = null; devId = null
                             pendingCloseAll = false
+                            val next = pendingOpen
+                            pendingOpen = null
+                            if (next != null) openDevice(next.first, next.second)
                         } else if (pendingSessionStart) {
                             pendingSessionStart = false
                             startSession()
@@ -487,6 +505,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     val fd = res.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
                     if (fd > 0L) {
                         smvrFrameDurationSumNs += fd
+                        smvrFrameDurationSamples++
                         smvrFrameDurationMinNs = minOf(smvrFrameDurationMinNs, fd)
                         smvrFrameDurationMaxNs = maxOf(smvrFrameDurationMaxNs, fd)
                     }
@@ -605,7 +624,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setOrientationHint(rot(l)); mr.prepare()
             if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
             smvrSensorFirstNs = 0L; smvrSensorLastNs = 0L; smvrSensorFrames = 0L
-            smvrFrameDurationSumNs = 0L; smvrFrameDurationMinNs = Long.MAX_VALUE; smvrFrameDurationMaxNs = 0L
+            smvrFrameDurationSumNs = 0L; smvrFrameDurationSamples = 0L; smvrFrameDurationMinNs = Long.MAX_VALUE; smvrFrameDurationMaxNs = 0L
             recorder = mr; recording = true; startSession()
         } catch (e: Exception) {
             DebugLog.w("startRec: ${e.message}"); onError("Can't start recording")
@@ -660,7 +679,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         if (wantFps >= 120 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
             val sensorFps = (smvrSensorFrames - 1).toDouble() * 1_000_000_000.0 /
                 (smvrSensorLastNs - smvrSensorFirstNs)
-            val fdSamples = if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrSensorFrames
+            val fdSamples = smvrFrameDurationSamples
             val fdAvg = if (fdSamples > 0L) smvrFrameDurationSumNs / fdSamples else 0L
             DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)} frameDurationAvgNs=$fdAvg frameDurationMinNs=${if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrFrameDurationMinNs} frameDurationMaxNs=$smvrFrameDurationMaxNs targetFrameDurationNs=${1_000_000_000L / wantFps}")
         } else if (wantFps >= 120) {
