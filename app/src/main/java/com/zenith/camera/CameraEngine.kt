@@ -15,6 +15,7 @@ import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.media.MediaExtractor
+import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
@@ -458,6 +459,19 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         return want
     }
 
+    /** Check actual encoder size/rate support instead of assuming MediaRecorder accepts 1080p120. */
+    private fun encoderSupports(mime: String, size: Size, fps: Int): Boolean = runCatching {
+        MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            .filter { it.isEncoder }
+            .any { info ->
+                info.supportedTypes.any { it.equals(mime, ignoreCase = true) } &&
+                    runCatching {
+                        info.getCapabilitiesForType(mime).videoCapabilities
+                            ?.areSizeAndRateSupported(size.width, size.height, fps.toDouble()) == true
+                    }.getOrDefault(false)
+            }
+    }.getOrDefault(false)
+
     @Suppress("DEPRECATION")
     private fun startRec() {
         val l = lens ?: return
@@ -470,10 +484,15 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setVideoSource(MediaRecorder.VideoSource.SURFACE)
             if (audio) mr.setAudioSource(MediaRecorder.AudioSource.MIC)
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4); mr.setOutputFile(pfd.fileDescriptor)
-            mr.setVideoEncoder(if (big) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+            val avc120 = wantFps < 120 || encoderSupports("video/avc", vs, wantFps)
+            val hevc120 = wantFps >= 120 && encoderSupports("video/hevc", vs, wantFps)
+            val useHevc = big || (wantFps >= 120 && !avc120 && hevc120)
+            if (wantFps >= 120) DebugLog.w("SMVR encoder capability: size=${vs.width}x${vs.height} fps=$wantFps AVC=$avc120 HEVC=$hevc120 selected=${if (useHevc) "HEVC" else "AVC"}")
+            if (wantFps >= 120 && !avc120 && !hevc120) DebugLog.w("No advertised MediaCodec encoder supports ${vs.width}x${vs.height}@$wantFps; MediaRecorder may fall back to a lower cadence")
+            mr.setVideoEncoder(if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
             if (audio) { mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); mr.setAudioEncodingBitRate(128000); mr.setAudioSamplingRate(44100) }
             mr.setVideoSize(vs.width, vs.height); mr.setVideoFrameRate(wantFps)
-            mr.setVideoEncodingBitRate(if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
+            mr.setVideoEncodingBitRate(if (wantFps >= 120) 60_000_000 else if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
             mr.setOrientationHint(rot(l)); mr.prepare()
             if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
             smvrSensorFirstNs = 0L; smvrSensorLastNs = 0L; smvrSensorFrames = 0L
