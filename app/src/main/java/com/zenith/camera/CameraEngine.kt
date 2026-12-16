@@ -11,11 +11,13 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.*
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
+import android.hardware.camera2.params.DynamicRangeProfiles
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
 import android.media.MediaExtractor
 import android.media.MediaCodecList
+import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
@@ -77,6 +79,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     @Volatile var flash = 0; @Volatile var night = false; @Volatile var antiband = 3   // flash: 0 off, 1 auto, 2 on, 3 torch
     private var faceAf: MeteringRectangle? = null
     @Volatile var hdr = false
+    @Volatile var videoHdr = false
     private var hdrWant = false; private val hdrShots = mutableListOf<ByteArray>()
     @Volatile private var lastIso = 0; @Volatile private var lastNs = 0L; @Volatile private var lastFocusD = 0f
     private var lockIso = 0; private var lockNs = 0L; private var lockEv = 0; private var lastRd = 0L
@@ -102,6 +105,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun audioLevel(): Int = if (recording && recStarted) runCatching { recorder?.maxAmplitude ?: 0 }.getOrDefault(0) else 0
     /** True only when the selected camera advertises an AE FPS range ending at 60. */
     fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
+
+    /** GXVcam documents HLG 10-bit; that is not proof of HDR10+ dynamic metadata. */
+    fun supportsHlg10(l: Lens): Boolean = Build.VERSION.SDK_INT >= 33 && runCatching {
+        val profiles = chars(l).get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles.orEmpty()
+        DynamicRangeProfiles.HLG10 in profiles
+    }.getOrDefault(false)
+
+    fun setVideoHdr(enabled: Boolean) = h.post {
+        if (!recording && videoHdr != enabled) { videoHdr = enabled; startSession() }
+    }
 
     /** Returns a real MediaRecorder output size for the requested standard frame rate. */
     fun supportedVideoSize(l: Lens, fps: Int): Size? {
@@ -342,6 +355,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val smvr = if (mode == Mode.VIDEO && wantFps >= 120)
             supportedSmvrMode(l, highSpeedSize ?: vsize(l), wantFps) else null
         val useMtkSmvr = smvr != null && !useHighSpeed && !useRegularHighFps
+        val useHlg10 = mode == Mode.VIDEO && videoHdr
+        val hlgEncoderProfile = if (useHlg10) hevcMain10ProfileLevel(vsize(l), wantFps) else null
+        if (useHlg10 && (!supportsHlg10(l) || hlgEncoderProfile == null)) {
+            DebugLog.w("HLG 10-bit unavailable: camera=\${l.physicalId ?: l.logicalId} cameraProfile=\${supportsHlg10(l)} HEVCMain10=\${hlgEncoderProfile != null}")
+            onError("This camera or encoder does not advertise HLG 10-bit recording")
+            return
+        }
         if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed && !useRegularHighFps && !useMtkSmvr) {
             DebugLog.w("120fps unavailable: camera=${l.physicalId ?: l.logicalId} size=${highSpeedSize} " +
                 "AE_FPS=${supportedAeFpsRanges(l)} constrainedHighSpeed=$useHighSpeed; refusing false 120fps")
@@ -396,7 +416,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 // Constrained high-speed sessions require the exact advertised stream size/range.
                 d.createConstrainedHighSpeedCaptureSession(outs, callback, h)
             } else {
-                val cfg = outs.map { s -> OutputConfiguration(s).apply { l.physicalId?.let { setPhysicalCameraId(it) } } }
+                val cfg = outs.map { s -> OutputConfiguration(s).apply {
+                    l.physicalId?.let { setPhysicalCameraId(it) }
+                    if (useHlg10 && Build.VERSION.SDK_INT >= 33) setDynamicRangeProfile(DynamicRangeProfiles.HLG10)
+                } }
                 d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) }, callback))
             }
         } catch (e: Exception) {
@@ -560,6 +583,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun repeat() {
+        if (sessionClosing || sessionCreating || pendingCloseAll) return
         val s = sess ?: return
         try {
             val request = builder() ?: return
@@ -575,7 +599,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
 
     /** nx, ny: tap position normalised within the portrait preview. */
     fun tap(nx: Float, ny: Float) = h.post {
-        val l = lens ?: return@post; val s = sess ?: return@post; if (mf) return@post
+        val l = lens ?: return@post; val s = sess ?: return@post; if (mf || sessionClosing || sessionCreating || pendingCloseAll) return@post
         val ar = chars(l).get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)!!; val c = crop(l)
         val (sx, sy) = if (l.front) (1 - ny) to nx else ny to (1 - nx)
         val x = c.left + sx * c.width(); val y = c.top + sy * c.height(); val hf = ar.width() / 16
@@ -622,6 +646,19 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         return want
     }
 
+    /** Find a real HEVC Main10 encoder profile/level for HLG 10-bit video. */
+    private fun hevcMain10ProfileLevel(size: Size, fps: Int): Pair<Int, Int>? = runCatching {
+        MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
+            .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals("video/hevc", true) } }
+            .firstNotNullOfOrNull { info ->
+                val caps = info.getCapabilitiesForType("video/hevc")
+                val video = caps.videoCapabilities
+                if (video?.areSizeAndRateSupported(size.width, size.height, fps.toDouble()) != true) return@firstNotNullOfOrNull null
+                caps.profileLevels.firstOrNull { it.profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10 }
+                    ?.let { it.profile to it.level }
+            }
+    }.getOrNull()
+
     /** Check actual encoder size/rate support instead of assuming MediaRecorder accepts 1080p120. */
     private fun encoderSupports(mime: String, size: Size, fps: Int): Boolean = runCatching {
         MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos
@@ -649,10 +686,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4); mr.setOutputFile(pfd.fileDescriptor)
             val avcSupported = encoderSupports("video/avc", vs, wantFps)
             val hevcSupported = encoderSupports("video/hevc", vs, wantFps)
-            val useHevc = big || (!avcSupported && hevcSupported)
+            val main10 = if (videoHdr) hevcMain10ProfileLevel(vs, wantFps) else null
+            if (videoHdr && (!supportsHlg10(l) || main10 == null)) throw IllegalStateException("HLG 10-bit camera/HEVC Main10 capability unavailable")
+            val useHevc = videoHdr || big || (!avcSupported && hevcSupported)
             if (wantFps >= 60) DebugLog.w("Video encoder capability: size=${vs.width}x${vs.height} fps=$wantFps AVC=$avcSupported HEVC=$hevcSupported selected=${if (useHevc) "HEVC" else "AVC"}")
             if (!avcSupported && !hevcSupported) DebugLog.w("No advertised MediaCodec encoder supports ${vs.width}x${vs.height}@$wantFps; MediaRecorder may fail or use a lower cadence")
             mr.setVideoEncoder(if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
+            if (videoHdr && main10 != null) mr.setVideoEncodingProfileLevel(main10.first, main10.second)
             if (audio) { mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); mr.setAudioEncodingBitRate(128000); mr.setAudioSamplingRate(44100) }
             mr.setVideoSize(vs.width, vs.height); mr.setVideoFrameRate(wantFps)
             mr.setVideoEncodingBitRate(if (wantFps >= 120) 60_000_000 else if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
