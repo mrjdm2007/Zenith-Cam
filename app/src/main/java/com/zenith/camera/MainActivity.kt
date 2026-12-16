@@ -480,6 +480,17 @@ class MainActivity : Activity() {
         return engine.supportsHighSpeed(l, size, 120) || engine.supportsRegularFps(l, size, 120) || engine.supportedSmvrMode(l, size, 120) != null
     }
 
+    /** The only advertised 120fps SMVR stream is 1920x1080; force 16:9 before enabling it. */
+    private fun ensure120Aspect() {
+        if (!vertical && ratioIdx != 1) {
+            ratioIdx = 1
+            ratioBtn.text = ratioNames[ratioIdx]
+            Prefs.put("ratio", ratioIdx)
+            engine.setRatio(ratioIdx)
+            toast("120fps requires 16:9 (1920×1080)")
+        }
+    }
+
     private fun loadFps(l: Lens) {
         val saved = Prefs.fps(l)
         val f = when (saved) {
@@ -487,6 +498,7 @@ class MainActivity : Activity() {
             60 -> if (engine.supports60(l)) 60 else 30
             else -> saved.coerceIn(24, 30)
         }
+        if (f == 120) ensure120Aspect()
         engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l)
     }
     private fun toggleFps() {
@@ -499,6 +511,7 @@ class MainActivity : Activity() {
         }
         val index = modes.indexOf(engine.wantFps).takeIf { it >= 0 } ?: 0
         val n = modes[(index + 1) % modes.size]
+        if (n == 120) ensure120Aspect()
         engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
     }
     private fun flipCamera() {
