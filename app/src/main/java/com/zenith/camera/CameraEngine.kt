@@ -85,6 +85,19 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     /** True only when the selected camera advertises an AE FPS range ending at 60. */
     fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
 
+    /** Exact constrained-high-speed mode advertised by the camera HAL. */
+    fun supportsHighSpeed(l: Lens, size: Size, fps: Int): Boolean = runCatching {
+        val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching false
+        size in map.highSpeedVideoSizes && map.getHighSpeedVideoFpsRangesFor(size).any { it.lower == fps && it.upper == fps }
+    }.getOrDefault(false)
+
+    fun highSpeedModes(l: Lens): List<Pair<Size, Range<Int>>> = runCatching {
+        val map = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP) ?: return@runCatching emptyList()
+        map.highSpeedVideoSizes.flatMap { size ->
+            map.getHighSpeedVideoFpsRangesFor(size).map { size to it }
+        }
+    }.getOrDefault(emptyList())
+
     /** Standard AE target FPS ranges; distinct from constrained high-speed stream configurations. */
     fun supportedAeFpsRanges(l: Lens): List<Range<Int>> {
         val id = l.physicalId ?: l.logicalId
@@ -183,10 +196,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             }, h)
             reader = r; outs += r.surface
         } else if (recording) outs += recorder!!.surface
-        val cfg = outs.map { s -> OutputConfiguration(s).apply { l.physicalId?.let { setPhysicalCameraId(it) } } }
+        val highSpeedSize = if (mode == Mode.VIDEO && wantFps >= 120) vsize(l) else null
+        val useHighSpeed = highSpeedSize != null && supportsHighSpeed(l, highSpeedSize, wantFps)
+        if (mode == Mode.VIDEO && wantFps >= 120 && !useHighSpeed) {
+            DebugLog.w("High-speed request unavailable: camera=${l.physicalId ?: l.logicalId} size=${highSpeedSize} fps=$wantFps; refusing to label regular capture as high-speed")
+            onError("The selected camera does not advertise this high-speed mode")
+            if (recording) finishRec(false)
+            return
+        }
         try {
-            d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) },
-                object : CameraCaptureSession.StateCallback() {
+            val callback = object : CameraCaptureSession.StateCallback() {
                     override fun onConfigured(s: CameraCaptureSession) {
                         if (my != gen) return s.close()
                         sess = s; repeat(); onSession()
@@ -194,8 +213,15 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                         catch (e: Exception) { DebugLog.w("rec start: ${e.message}"); onError("Recording failed to start"); finishRec(true) }
                     }
                     override fun onConfigureFailed(s: CameraCaptureSession) { onError("Configuration failed"); if (recording) finishRec(true) }
-                }))
-        } catch (e: Exception) { onError("Session failed: ${e.message}") }
+                }
+            if (useHighSpeed) {
+                // Constrained high-speed sessions require the exact advertised stream size/range.
+                d.createConstrainedHighSpeedCaptureSession(outs, callback, h)
+            } else {
+                val cfg = outs.map { s -> OutputConfiguration(s).apply { l.physicalId?.let { setPhysicalCameraId(it) } } }
+                d.createCaptureSession(SessionConfiguration(SessionConfiguration.SESSION_REGULAR, cfg, { h.post(it) }, callback))
+            }
+        } catch (e: Exception) { onError("Session failed: ${e.message}"); DebugLog.w("session create failed: ${e.message}") }
     }
 
     /** Photos get the Look baked in; HDR combines the normal and under-exposed frames (Ultra HDR on Android 14+). */
@@ -287,7 +313,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
 
     private fun repeat() {
         val s = sess ?: return
-        try { builder()?.let { s.setRepeatingRequest(it.build(), cb, h) } } catch (e: Exception) { DebugLog.w("repeat failed: ${e.message}") }
+        try {
+            val request = builder() ?: return
+            val l = lens ?: return
+            val useHighSpeed = mode == Mode.VIDEO && wantFps >= 120 && supportsHighSpeed(l, vsize(l), wantFps)
+            if (useHighSpeed) {
+                val hs = s as? CameraConstrainedHighSpeedCaptureSession
+                    ?: throw IllegalStateException("HAL did not create a constrained high-speed session")
+                hs.setRepeatingBurst(hs.createHighSpeedRequestList(request.build()), cb, h)
+            } else s.setRepeatingRequest(request.build(), cb, h)
+        } catch (e: Exception) { DebugLog.w("repeat failed: ${e.message}"); onError("Camera request failed") }
     }
 
     /** nx, ny: tap position normalised within the portrait preview. */
