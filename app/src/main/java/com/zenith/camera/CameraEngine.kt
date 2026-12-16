@@ -61,6 +61,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var pendingSessionStart = false
     private var pendingCloseAll = false
     private var pendingOpen: Pair<Lens, Float>? = null
+    private var deviceClosePending = false
     private var hfpsRequestLogged = false
     private var smvrFrameDurationSamples = 0L
     private var lens: Lens? = null; private var zoom = 1f; private var ev = 0; private var af: MeteringRectangle? = null
@@ -229,7 +230,10 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 }
                 override fun onClosed(d: CameraDevice) {
                     DebugLog.w("CameraDevice closed: id=${d.id} generation=$gen")
-                    if (pendingCloseAll && d.id == devId) finishPendingDeviceClose()
+                    if (deviceClosePending && d.id == devId) {
+                        deviceClosePending = false
+                        finishPendingDeviceClose()
+                    }
                 }
             }, h)
         } catch (e: Exception) { onError("Open failed: ${e.message}") }
@@ -260,6 +264,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun finishPendingDeviceClose() {
+        if (deviceClosePending) return
         devId = null
         pendingCloseAll = false
         val next = pendingOpen
@@ -284,6 +289,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val oldDevice = dev
         if (oldDevice != null) {
             dev = null
+            deviceClosePending = true
             oldDevice.close()
             return // Wait for CameraDevice.onClosed before opening another camera.
         }
@@ -373,10 +379,13 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                         if (sess === s) sess = null
                         sessionClosing = false
                         releaseSessionOutputs()
-                                        if (pendingCloseAll) {
+                        if (pendingCloseAll) {
                             val oldDevice = dev
                             dev = null
-                            if (oldDevice != null) oldDevice.close() else finishPendingDeviceClose()
+                            if (oldDevice != null) {
+                                deviceClosePending = true
+                                oldDevice.close()
+                            } else finishPendingDeviceClose()
                         } else if (pendingSessionStart) {
                             pendingSessionStart = false
                             startSession()
