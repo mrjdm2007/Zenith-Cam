@@ -42,7 +42,7 @@ object MtkHdrProbe {
                 .filter { hdrName.containsMatchIn(it) }.sorted().ifEmpty { listOf("none exposed") }
         }.getOrElse { listOf("query-error(${it.message})") } else listOf("API<28")
         return "HDR probe camera=$id standardDynamicRangeProfiles=[$standardProfiles] " +
-            "vendorCharacteristics=[${characteristics.joinToString("; ")}] " +
+            "vendorCharacteristics=[$characteristics] " +
             "vendorRequestKeys=[${requestKeys.joinToString()}] " +
             "vendorSessionKeys=[${sessionKeys.joinToString()}]"
     }
