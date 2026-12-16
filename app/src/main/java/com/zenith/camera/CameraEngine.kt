@@ -372,7 +372,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     val plane = im.planes[0]; val buffer = plane.buffer
                     val bytes = ByteArray(buffer.remaining()); buffer.get(bytes)
                     if (rawMode) {
-                        val meta = "format=RAW10\\nwidth=${im.width}\\nheight=${im.height}\\nrowStride=${plane.rowStride}\\npixelStride=${plane.pixelStride}\\npacking=Android ImageFormat.RAW10 packed 10-bit Bayer\\n"
+                        val meta = "format=RAW10\nwidth=${im.width}\nheight=${im.height}\nrowStride=${plane.rowStride}\npixelStride=${plane.pixelStride}\npacking=Android ImageFormat.RAW10 packed 10-bit Bayer\n"
                         val uri = Storage.saveRaw10(ctx, bytes, meta)
                         DebugLog.w("RAW10 saved: ${im.width}x${im.height} rowStride=${plane.rowStride} pixelStride=${plane.pixelStride} bytes=${bytes.size}")
                         onSaved(uri, false)
@@ -771,6 +771,18 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
             } ?: run { DebugLog.w("FPS validation: no video track in $uri"); return }
             extractor.selectTrack(track)
+            val trackFormat = extractor.getTrackFormat(track)
+            val mime = trackFormat.getString(MediaFormat.KEY_MIME)
+            val profile = trackFormat.getIntegerOrNull(MediaFormat.KEY_PROFILE)
+            val bitDepth = if (Build.VERSION.SDK_INT >= 29) trackFormat.getIntegerOrNull(MediaFormat.KEY_BIT_DEPTH) else null
+            val transfer = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_TRANSFER)
+            val standard = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_STANDARD)
+            val range = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_RANGE)
+            val main10Profile = profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            DebugLog.w("Video format validation: mime=$mime profile=$profile main10=$main10Profile bitDepth=$bitDepth colorTransfer=$transfer colorStandard=$standard colorRange=$range hdrRequested=$videoHdr")
+            if (videoHdr && (!main10Profile || (bitDepth != null && bitDepth < 10) || transfer != MediaFormat.COLOR_TRANSFER_HLG)) {
+                DebugLog.w("10-bit HDR validation FAILED: output metadata does not confirm HEVC Main10 + HLG")
+            } else if (videoHdr) DebugLog.w("10-bit HDR validation passed: HEVC Main10 + HLG metadata present")
             var count = 0L
             var firstUs = -1L
             var lastUs = -1L
