@@ -230,7 +230,7 @@ class MainActivity : Activity() {
         bottom.addView(expBar, LinearLayout.LayoutParams(M, W)); bottom.layoutTransition = LayoutTransition()
         bottom.addView(modes); bottom.addView(shutterRow, LinearLayout.LayoutParams(M, W))
         root.addView(bottom, FrameLayout.LayoutParams(M, W, Gravity.BOTTOM))
-        setContentView(root); setVideo(false); updateUi(1f); updateChips(); refreshAdj()
+        setContentView(root); setVideo(true); updateUi(1f); updateChips(); refreshAdj()
     }
 
     private fun tintGrid() { gridBtn.setColorFilter(if (grid.style == 0) dim else accent); Toast.makeText(this, "Grid: ${gridNames[grid.style]}", Toast.LENGTH_SHORT).show() }
@@ -370,9 +370,12 @@ class MainActivity : Activity() {
             val actions = LinearLayout(this).apply { gravity = Gravity.END; orientation = LinearLayout.HORIZONTAL }
             val copy = chip("COPY LOG").apply {
                 setOnClickListener {
+                    // Refresh from disk at copy time so entries written after the dialog opened are included.
+                    val latestLog = DebugLog.tail(this@MainActivity)
+                    logText.text = latestLog
                     val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Zenith diagnostic log", logText.text))
-                    toast("Log copied")
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Zenith diagnostic log", latestLog))
+                    toast("Latest log copied")
                 }
             }
             val clear = chip("CLEAR").apply {
