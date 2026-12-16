@@ -364,6 +364,14 @@ class MainActivity : Activity() {
     private fun buildSettingsPane(): LinearLayout {
         val p = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         fun add(v: View) = p.addView(v, LinearLayout.LayoutParams(M, W).apply { topMargin = dp(6) })
+        add(settingChip("Photo format", { if (engine.raw10Enabled) "RAW10" else "JPEG" }) {
+            if (video) { toast("RAW10 is photo-only"); return@settingChip }
+            val l = cur()
+            if (l == null || !engine.supportsRaw10(l)) { toast("This camera does not expose RAW10"); return@settingChip }
+            engine.raw10Enabled = !engine.raw10Enabled
+            toast(if (engine.raw10Enabled) "RAW10 enabled; reopen camera session" else "JPEG enabled")
+            engine.open(l, curZoom)
+        })
         add(settingChip("JPEG quality", { "${engine.jpegQ}" }) { engine.jpegQ = when (engine.jpegQ) { 90 -> 95; 95 -> 98; else -> 90 }; Prefs.put("jq", engine.jpegQ) })
         add(settingChip("Preview", { if (engine.previewMax >= 1920) "1080p" else "720p" }) { engine.previewMax = if (engine.previewMax >= 1920) 1280 else 1920; Prefs.put("pv", if (engine.previewMax >= 1920) 1080 else 720); engine.setRes(resIdx) })
         add(settingChip("Haptics", { if (Prefs.int("hap", 1) == 1) "On" else "Off" }) { Prefs.put("hap", 1 - Prefs.int("hap", 1)) })
