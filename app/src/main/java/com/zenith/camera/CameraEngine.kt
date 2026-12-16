@@ -774,13 +774,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             val trackFormat = extractor.getTrackFormat(track)
             val mime = trackFormat.getString(MediaFormat.KEY_MIME)
             val profile = trackFormat.getIntegerOrNull(MediaFormat.KEY_PROFILE)
-            val bitDepth = if (Build.VERSION.SDK_INT >= 29) trackFormat.getIntegerOrNull(MediaFormat.KEY_BIT_DEPTH) else null
             val transfer = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_TRANSFER)
             val standard = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_STANDARD)
             val range = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_RANGE)
             val main10Profile = profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-            DebugLog.w("Video format validation: mime=$mime profile=$profile main10=$main10Profile bitDepth=$bitDepth colorTransfer=$transfer colorStandard=$standard colorRange=$range hdrRequested=$videoHdr")
-            if (videoHdr && (!main10Profile || (bitDepth != null && bitDepth < 10) || transfer != MediaFormat.COLOR_TRANSFER_HLG)) {
+            DebugLog.w("Video format validation: mime=$mime profile=$profile main10=$main10Profile colorTransfer=$transfer colorStandard=$standard colorRange=$range hdrRequested=$videoHdr")
+            if (videoHdr && (!main10Profile || transfer != MediaFormat.COLOR_TRANSFER_HLG)) {
                 DebugLog.w("10-bit HDR validation FAILED: output metadata does not confirm HEVC Main10 + HLG")
             } else if (videoHdr) DebugLog.w("10-bit HDR validation passed: HEVC Main10 + HLG metadata present")
             var count = 0L
@@ -802,12 +801,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                 fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else -1
             val width = fmt.getIntegerOrNull(MediaFormat.KEY_WIDTH)
             val height = fmt.getIntegerOrNull(MediaFormat.KEY_HEIGHT)
-            val profile = fmt.getIntegerOrNull(MediaFormat.KEY_PROFILE)
+            val fileProfile = fmt.getIntegerOrNull(MediaFormat.KEY_PROFILE)
             val colorStandard = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_STANDARD)
             val colorTransfer = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_TRANSFER)
             val colorRange = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_RANGE)
             val isHevcMain10 = fmt.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_HEVC &&
-                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+                fileProfile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
             val hlg = colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
             DebugLog.w(
                 "Video file validation: uri=$uri mime=${fmt.getString(MediaFormat.KEY_MIME)} size=${width}x$height " +
