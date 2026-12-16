@@ -36,9 +36,9 @@ class MainActivity : Activity() {
     private lateinit var stabBtn: TextView; private lateinit var afBtn: TextView; private lateinit var aBtn: TextView; private lateinit var bBtn: TextView; private lateinit var rackBtn: TextView
     private lateinit var pro: LinearLayout; private lateinit var lensRow: LinearLayout; private lateinit var focusRow: LinearLayout; private lateinit var focusSeek: SeekBar; private lateinit var focusLabel: TextView
     private lateinit var adj: SeekBar; private lateinit var adjLabel: TextView
-    private lateinit var hdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
+    private lateinit var hdrBtn: TextView; private lateinit var videoHdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
     private lateinit var sInt: SeekBar; private lateinit var sR: SeekBar; private lateinit var sG: SeekBar; private lateinit var sB: SeekBar
-    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false
+    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false; private var videoHdrOn = false
     private lateinit var adjBox: LinearLayout; private lateinit var chipScroll: HorizontalScrollView; private lateinit var expBtn: TextView; private lateinit var flipView: View; private lateinit var settingsPane: LinearLayout
     private val lookLabels = mutableMapOf<String, TextView>(); private var restored = false; private var uiRot = 0; private var zoomAnim: ValueAnimator? = null
     private lateinit var flashBtn: TextView; private lateinit var timerBtn: TextView; private lateinit var nightBtn: TextView; private lateinit var edge: View; private lateinit var meter: View; private lateinit var countdown: TextView
@@ -150,8 +150,18 @@ class MainActivity : Activity() {
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
+        videoHdrBtn = chip("HLG10").apply { setOnClickListener {
+            if (engine.recording) return@setOnClickListener
+            val l = cur() ?: return@setOnClickListener
+            if (!engine.supportsHlg10(l)) { toast("This camera does not advertise HLG 10-bit video"); return@setOnClickListener }
+            videoHdrOn = !videoHdrOn
+            engine.setVideoHdr(videoHdrOn)
+            text = if (videoHdrOn) "HLG10 ON" else "HLG10"
+            setTextColor(if (videoHdrOn) accent else txt)
+            toast(if (videoHdrOn) "HLG 10-bit enabled; HEVC Main10 required" else "HLG 10-bit off")
+        } }
         flashBtn = chip("⚡ off").apply { setOnClickListener { cycleFlash() } }
-        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
+        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
         root.addView(top, FrameLayout.LayoutParams(M, dp(52), Gravity.TOP))
         timer = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(4), dp(12), dp(4)); visibility = View.GONE; background = pillBg("#E53935") }
         root.addView(timer, FrameLayout.LayoutParams(W, W, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(62) })
@@ -342,7 +352,7 @@ class MainActivity : Activity() {
     }
     /** The screen stays portrait; controls turn to follow the phone, so they are upright in landscape too. */
     private fun rotateUi(o: Int) {
-        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
+        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
         for (v in vs) { val c = v.rotation; val d = ((-o - c) % 360f + 540f) % 360f - 180f; v.animate().rotation(c + d).setDuration(250).start() }
     }
     private fun settingChip(label: String, value: () -> String, onClick: () -> Unit): TextView {
@@ -438,7 +448,7 @@ class MainActivity : Activity() {
     private fun setVideo(v: Boolean) {
         if (engine.recording) return
         video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
-        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE
+        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE; videoHdrBtn.visibility = if (v) View.VISIBLE else View.GONE
         if (v) cur()?.let { loadFps(it) }
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel(); flashIdx = 0; applyFlash()
     }
@@ -525,6 +535,10 @@ class MainActivity : Activity() {
         ensure120Aspect()
         val telephoto = !l.front && l.ratio >= 2.5f
         val targetFps = if (telephoto) 60 else 120
+        if (videoHdrOn && !engine.supportsHlg10(l)) {
+            videoHdrOn = false; engine.setVideoHdr(false); videoHdrBtn.text = "HLG10"; videoHdrBtn.setTextColor(txt)
+            toast("HLG 10-bit is unavailable on this lens")
+        }
         if (telephoto) {
             val size = engine.supportedVideoSize(l, 60)
             if (size == null) {
