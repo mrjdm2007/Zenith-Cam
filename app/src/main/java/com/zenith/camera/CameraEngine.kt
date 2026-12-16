@@ -73,6 +73,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var smvrSensorFirstNs = 0L
     private var smvrSensorLastNs = 0L
     private var smvrSensorFrames = 0L
+    private var smvrFrameDurationSumNs = 0L
+    private var smvrFrameDurationMinNs = Long.MAX_VALUE
+    private var smvrFrameDurationMaxNs = 0L
 
     private fun eff() = if (mode == Mode.VIDEO && vertical) 1 else ratio
     private fun chars(l: Lens) = cm.getCameraCharacteristics(l.logicalId)
@@ -304,9 +307,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             if (ns > fr) { iso = (iso * ns.toDouble() / fr).toInt(); ns = fr }
         }
         if (iso > 0 && ns > 0) {
+            // A manual exposure lock alone does not force the sensor to advance at 120fps.
+            val smvrIntervalNs = if (recording && mode == Mode.VIDEO && wantFps >= 120) 1_000_000_000L / wantFps else 0L
+            if (smvrIntervalNs > 0L && ns > smvrIntervalNs) {
+                iso = (iso.toDouble() * ns.toDouble() / smvrIntervalNs).toInt()
+                ns = smvrIntervalNs
+            }
             b.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             b.set(CaptureRequest.SENSOR_SENSITIVITY, isoRange(l)?.let { iso.coerceIn(it.lower, it.upper) } ?: iso)
             b.set(CaptureRequest.SENSOR_EXPOSURE_TIME, shutRange(l)?.let { ns.coerceIn(it.lower, it.upper) } ?: ns)
+            if (smvrIntervalNs > 0L) b.set(CaptureRequest.SENSOR_FRAME_DURATION, smvrIntervalNs)
         } else b.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, ev)
     }
 
@@ -334,7 +344,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         }
         b.set(CaptureRequest.SCALER_CROP_REGION, crop(l))
         ae(b, l)
-        if (chars(l).get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)?.contains(1) == true) b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, 1)
+        val highFpsRecording = recording && mode == Mode.VIDEO && wantFps >= 120
+        if (!highFpsRecording && chars(l).get(CameraCharacteristics.STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES)?.contains(1) == true)
+            b.set(CaptureRequest.STATISTICS_FACE_DETECT_MODE, 1)
         if (chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES)?.contains(antiband) == true) b.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, antiband)
         if (flash == 3 && g(l, CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
         b.set(CaptureRequest.CONTROL_AWB_MODE, wbModes(l).getOrElse(wb) { 1 })
@@ -343,7 +355,11 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             b.set(CaptureRequest.CONTROL_AF_MODE, if (mode == Mode.VIDEO) CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             (af ?: faceAf)?.let { b.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(it)); b.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(it)) }
         }
-        if (stab in stabModes(l)) {
+        if (highFpsRecording) {
+            // EIS/OIS can restrict high-speed stream combinations on vendor camera HALs.
+            b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+            b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        } else if (stab in stabModes(l)) {
             if (stab != 1) b.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, if (stab == 3) 0 else 1)
             b.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, if (mode == Mode.VIDEO && stab != 0) 1 else 0)
         }
@@ -366,6 +382,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     if (smvrSensorFirstNs == 0L) smvrSensorFirstNs = ts
                     smvrSensorLastNs = ts
                     smvrSensorFrames++
+                    val fd = res.get(CaptureResult.SENSOR_FRAME_DURATION) ?: 0L
+                    if (fd > 0L) {
+                        smvrFrameDurationSumNs += fd
+                        smvrFrameDurationMinNs = minOf(smvrFrameDurationMinNs, fd)
+                        smvrFrameDurationMaxNs = maxOf(smvrFrameDurationMaxNs, fd)
+                    }
                 }
             }
             lastFocusD = res.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: lastFocusD
@@ -455,6 +477,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setOrientationHint(rot(l)); mr.prepare()
             if (isoManual == 0 && shutNs == 0L && lastNs > 0) { lockIso = lastIso; lockNs = lastNs; lockEv = ev } else lockNs = 0   // exposure locks at record start
             smvrSensorFirstNs = 0L; smvrSensorLastNs = 0L; smvrSensorFrames = 0L
+            smvrFrameDurationSumNs = 0L; smvrFrameDurationMinNs = Long.MAX_VALUE; smvrFrameDurationMaxNs = 0L
             recorder = mr; recording = true; startSession()
         } catch (e: Exception) {
             DebugLog.w("startRec: ${e.message}"); onError("Can't start recording")
@@ -509,7 +532,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         if (wantFps >= 120 && smvrSensorFrames > 1 && smvrSensorLastNs > smvrSensorFirstNs) {
             val sensorFps = (smvrSensorFrames - 1).toDouble() * 1_000_000_000.0 /
                 (smvrSensorLastNs - smvrSensorFirstNs)
-            DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)}")
+            val fdAvg = if (smvrSensorFrames > 0L) smvrFrameDurationSumNs / smvrSensorFrames else 0L
+            DebugLog.w("SMVR sensor cadence: frames=$smvrSensorFrames spanNs=${smvrSensorLastNs - smvrSensorFirstNs} measuredSensorFps=${"%.2f".format(java.util.Locale.US, sensorFps)} frameDurationAvgNs=$fdAvg frameDurationMinNs=${if (smvrFrameDurationMinNs == Long.MAX_VALUE) 0L else smvrFrameDurationMinNs} frameDurationMaxNs=$smvrFrameDurationMaxNs targetFrameDurationNs=${1_000_000_000L / wantFps}")
         } else if (wantFps >= 120) {
             DebugLog.w("SMVR sensor cadence unavailable: frames=$smvrSensorFrames")
         }
