@@ -3,6 +3,8 @@ package com.zenith.camera
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.params.StreamConfigurationMap
+import android.media.CamcorderProfile
+import android.os.Build
 import android.util.Range
 import android.util.Size
 
@@ -30,8 +32,21 @@ object MtkHighFpsProbe {
         smvrModes(manager, cameraId).firstOrNull { it.size == size && it.maxFps == fps }
     private val vendorName = Regex("hfps|smvr|high.?fps|slow.?motion", RegexOption.IGNORE_CASE)
 
-    fun inspect(manager: CameraManager, logicalId: String, physicalId: String? = null): String =
-        listOfNotNull(logicalId, physicalId).distinct().joinToString("\n") { inspectOne(manager, it) }
+    fun inspect(manager: CameraManager, logicalId: String, physicalId: String? = null): String {
+        val ids = linkedSetOf<String>()
+        ids += logicalId
+        physicalId?.let { ids += it }
+        // A standalone physical camera ID can omit video profiles that are exposed only
+        // through its logical multi-camera parent. Probe every parent that lists this sensor.
+        val sensorId = physicalId ?: logicalId
+        manager.cameraIdList.forEach { parentId ->
+            runCatching {
+                val parent = manager.getCameraCharacteristics(parentId)
+                if (sensorId in parent.physicalCameraIds) ids += parentId
+            }
+        }
+        return ids.joinToString("\n") { inspectOne(manager, it) }
+    }
 
     private fun inspectOne(manager: CameraManager, id: String): String {
         val c = runCatching { manager.getCameraCharacteristics(id) }.getOrElse {
@@ -39,7 +54,13 @@ object MtkHighFpsProbe {
         }
         val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.joinToString(",") ?: "unknown"
         val aeRanges = c.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString() ?: "none"
-        val highSpeed = describeHighSpeed(c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP))
+        val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        val highSpeed = describeHighSpeed(map)
+        val recorderSizes = runCatching {
+            map?.getOutputSizes(android.media.MediaRecorder::class.java)
+                ?.joinToString { "${it.width}x${it.height}" } ?: "none"
+        }.getOrDefault("query-error")
+        val profiles = describe1080pProfiles(id)
         val vendorValues = c.keys.filter { vendorName.containsMatchIn(it.name) }.sortedBy { it.name }.map { key ->
             @Suppress("UNCHECKED_CAST")
             val value = runCatching { c.get(key as CameraCharacteristics.Key<Any>) }.getOrNull()
@@ -47,9 +68,27 @@ object MtkHighFpsProbe {
         }.ifEmpty { listOf("none exposed through CameraCharacteristics.keys") }.joinToString("; ")
         val vendorRequestKeys = c.availableCaptureRequestKeys.map { it.name }
             .filter { vendorName.containsMatchIn(it) }.sorted().ifEmpty { listOf("none") }.joinToString(", ")
-        return "HFPS probe camera=$id caps=[$caps] AE_FPS=[$aeRanges] highSpeed=[$highSpeed] " +
+        val physicalIds = c.physicalCameraIds.sorted().joinToString(",").ifBlank { "none" }
+        return "HFPS probe camera=$id physicalIds=[$physicalIds] caps=[$caps] AE_FPS=[$aeRanges] " +
+            "highSpeed=[$highSpeed] recorderSizes=[$recorderSizes] 1080pProfiles=[$profiles] " +
             "vendorCharacteristics=[$vendorValues] vendorRequestKeys=[$vendorRequestKeys]"
     }
+
+    private fun describe1080pProfiles(cameraId: String): String = runCatching {
+        if (Build.VERSION.SDK_INT >= 31) {
+            val all = CamcorderProfile.getAll(cameraId, CamcorderProfile.QUALITY_1080P)
+            val profiles = all?.videoProfiles.orEmpty()
+            if (profiles.isNotEmpty()) profiles.joinToString("/") {
+                "${it.width}x${it.height}@${it.frameRate}fps(codec=${it.codec},profile=${it.profile})"
+            } else "none"
+        } else {
+            val numericId = cameraId.toIntOrNull() ?: return@runCatching "not-numeric"
+            if (!CamcorderProfile.hasProfile(numericId, CamcorderProfile.QUALITY_1080P)) "none"
+            else CamcorderProfile.get(numericId, CamcorderProfile.QUALITY_1080P).let {
+                "${it.videoFrameWidth}x${it.videoFrameHeight}@${it.videoFrameRate}fps(codec=${it.videoCodec})"
+            }
+        }
+    }.getOrElse { "query-error(${it.message})" }
 
     private fun describeHighSpeed(map: StreamConfigurationMap?): String {
         if (map == null) return "unavailable"
