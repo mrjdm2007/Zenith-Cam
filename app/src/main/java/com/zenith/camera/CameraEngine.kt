@@ -213,6 +213,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun open(l: Lens, z: Float) = h.post {
         lens = l; zoom = z; af = null; faceAf = null
         probeHighFpsCapabilities(l)
+        val hdrProbe = MtkHdrProbe.inspect(cm, l.logicalId, l.physicalId)
+        hdrProbe.lineSequence().forEach { DebugLog.w(it) }
         if (devId == l.logicalId && dev != null) {
             startSession()
         } else {
