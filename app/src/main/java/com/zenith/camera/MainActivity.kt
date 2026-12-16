@@ -38,7 +38,7 @@ class MainActivity : Activity() {
     private lateinit var adj: SeekBar; private lateinit var adjLabel: TextView
     private lateinit var hdrBtn: TextView; private lateinit var videoHdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
     private lateinit var sInt: SeekBar; private lateinit var sR: SeekBar; private lateinit var sG: SeekBar; private lateinit var sB: SeekBar
-    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false; private var videoHdrOn = false
+    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false; private var videoMain10On = true
     private lateinit var adjBox: LinearLayout; private lateinit var chipScroll: HorizontalScrollView; private lateinit var expBtn: TextView; private lateinit var flipView: View; private lateinit var settingsPane: LinearLayout
     private val lookLabels = mutableMapOf<String, TextView>(); private var restored = false; private var uiRot = 0; private var zoomAnim: ValueAnimator? = null
     private lateinit var flashBtn: TextView; private lateinit var timerBtn: TextView; private lateinit var nightBtn: TextView; private lateinit var edge: View; private lateinit var meter: View; private lateinit var countdown: TextView
@@ -150,17 +150,15 @@ class MainActivity : Activity() {
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
-        videoHdrBtn = chip("HLG10 1080p30").apply { setOnClickListener {
+        videoHdrBtn = chip("HEVC10 ON").apply { setOnClickListener {
             if (engine.recording) return@setOnClickListener
-            val l = cur() ?: return@setOnClickListener
-            if (!engine.supportsHlg10(l)) { toast("This camera does not advertise HLG 10-bit video"); return@setOnClickListener }
-            videoHdrOn = !videoHdrOn
-            engine.setVideoHdr(videoHdrOn)
-            text = if (videoHdrOn) "HLG10 ON" else "HLG10 1080p30"
-            setTextColor(if (videoHdrOn) accent else txt)
-            if (videoHdrOn) { fpsBtn.text = "30fps"; resBtn.text = "1080p" }
-            else cur()?.let { loadFps(it) }
-            toast(if (videoHdrOn) "HLG 10-bit video: 1080p at 30fps" else "HLG 10-bit off")
+            videoMain10On = !videoMain10On
+            engine.setVideoHdr(false)
+            engine.setVideoMain10(videoMain10On)
+            text = if (videoMain10On) "HEVC10 ON" else "HEVC10 OFF"
+            setTextColor(if (videoMain10On) accent else txt)
+            cur()?.let { loadFps(it) }
+            toast(if (videoMain10On) "HEVC Main10 requested: 1080p30" else "Standard video mode")
         } }
         flashBtn = chip("⚡ off").apply { setOnClickListener { cycleFlash() } }
         listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
@@ -250,7 +248,10 @@ class MainActivity : Activity() {
     private fun flashZoom() { zoomToast.text = String.format("%.1fx", curZoom); zoomToast.animate().cancel(); zoomToast.alpha = 1f; zoomToast.animate().alpha(0f).setStartDelay(600).setDuration(300).start() }
     private fun onRes() {
         if (engine.recording) return
-        if (video) { uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel() }
+        if (video) {
+            if (videoMain10On) { toast("HEVC Main10 mode is fixed at 1080p30"); return }
+            uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel()
+        }
         else { val n = engine.photoSizes().size; if (n > 1) { resIdx = (resIdx + 1) % n; engine.setRes(resIdx); Prefs.put("res", resIdx); updateResLabel() } }
     }
 
@@ -448,7 +449,9 @@ class MainActivity : Activity() {
         }
     }
     private fun updateResLabel() {
-        resBtn.text = if (video) (if (uhd) "4K" else "HD") else engine.photoSizes().getOrNull(resIdx)?.let { "${(it.width * it.height / 1e6).roundToInt()}MP" } ?: "MP"
+        resBtn.text = if (video) {
+            if (videoMain10On) "1080p" else if (uhd) "4K" else "HD"
+        } else engine.photoSizes().getOrNull(resIdx)?.let { "${(it.width * it.height / 1e6).roundToInt()}MP" } ?: "MP"
     }
     /** Vertical video: no ratio selector and no phi (Fibonacci) guide. */
     private fun updateVertical() {
@@ -540,17 +543,17 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Zenith's video mode is dedicated to the phone's advertised 1080p120 SMVR path. */
+    /** Default video configuration is 1080p30 HEVC Main10. */
     private fun loadFps(l: Lens) {
         ensure120Aspect()
         val telephoto = !l.front && l.ratio >= 2.5f
-        val targetFps = if (videoHdrOn) 30 else if (telephoto) 60 else 120
-        if (videoHdrOn && !engine.supportsHlg10(l)) {
-            videoHdrOn = false; engine.setVideoHdr(false); videoHdrBtn.text = "HLG10 1080p30"; videoHdrBtn.setTextColor(txt)
-            toast("HLG 10-bit is unavailable on this lens")
-        }
-        if (videoHdrOn) {
-            fpsBtn.text = "30fps"; resBtn.text = "1080p"
+        val targetFps = if (videoMain10On) 30 else if (telephoto) 60 else 120
+        engine.setVideoHdr(false)
+        engine.setVideoMain10(videoMain10On)
+        if (videoMain10On) {
+            fpsBtn.text = "30fps"
+            resBtn.text = "1080p"
+            DebugLog.w("Default video request: 1920x1080@30 HEVC Main10; camera-native 10-bit support must be verified from HAL/session output")
         } else if (telephoto) {
             val size = engine.supportedVideoSize(l, 60)
             if (size == null) {
@@ -564,6 +567,7 @@ class MainActivity : Activity() {
         }
         engine.setFps(targetFps)
         fpsBtn.text = "${targetFps}fps"
+        updateResLabel()
         loadLook(l)
     }
     private fun flipCamera() {
