@@ -6,8 +6,28 @@ import android.hardware.camera2.params.StreamConfigurationMap
 import android.util.Range
 import android.util.Size
 
-/** Read-only MediaTek/high-speed capability inspection. Never inject vendor request tags. */
+/** MediaTek high-FPS capability inspection and SMVR mode decoding. */
+data class MtkSmvrMode(val size: Size, val maxFps: Int, val batchNum: Int)
+
 object MtkHighFpsProbe {
+    private const val SMVR_CHARACTERISTIC = "com.mediatek.smvrfeature.availableSmvrModes"
+    const val SMVR_REQUEST_KEY = "com.mediatek.smvrfeature.smvrMode"
+
+    /** MediaTek encodes SMVR entries as repeating [width, height, maxFps, customBatchNum] tuples. */
+    fun smvrModes(manager: CameraManager, cameraId: String): List<MtkSmvrMode> = runCatching {
+        val c = manager.getCameraCharacteristics(cameraId)
+        val key = c.keys.firstOrNull { it.name == SMVR_CHARACTERISTIC } ?: return@runCatching emptyList()
+        @Suppress("UNCHECKED_CAST")
+        val raw = c.get(key as CameraCharacteristics.Key<IntArray>) ?: return@runCatching emptyList()
+        if (raw.size < 4 || raw.size % 4 != 0) return@runCatching emptyList()
+        raw.asList().chunked(4).mapNotNull { tuple ->
+            val w = tuple[0]; val h = tuple[1]; val fps = tuple[2]; val batch = tuple[3]
+            if (w > 0 && h > 0 && fps > 0 && batch > 0) MtkSmvrMode(Size(w, h), fps, batch) else null
+        }
+    }.getOrDefault(emptyList())
+
+    fun findSmvrMode(manager: CameraManager, cameraId: String, size: Size, fps: Int): MtkSmvrMode? =
+        smvrModes(manager, cameraId).firstOrNull { it.size == size && it.maxFps == fps }
     private val vendorName = Regex("hfps|smvr|high.?fps|slow.?motion", RegexOption.IGNORE_CASE)
 
     fun inspect(manager: CameraManager, logicalId: String, physicalId: String? = null): String =
