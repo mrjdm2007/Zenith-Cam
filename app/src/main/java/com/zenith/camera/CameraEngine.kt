@@ -228,6 +228,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     startSession()
                 }
                 override fun onDisconnected(d: CameraDevice) {
+                    if (dev !== d) { DebugLog.w("Ignoring stale camera disconnect: id=${d.id}"); d.close(); return }
                     DebugLog.w("CameraDevice disconnected: id=${d.id} generation=$gen")
                     if (dev === d) {
                         dev = null
@@ -237,6 +238,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     onError("Camera disconnected (see Zenith log)")
                 }
                 override fun onError(d: CameraDevice, e: Int) {
+                    if (dev !== d) { DebugLog.w("Ignoring stale camera error: id=${d.id} code=$e"); d.close(); return }
                     DebugLog.w("CameraDevice error: id=${d.id} code=$e generation=$gen")
                     if (dev === d) dev = null
                     d.close(); onError("Camera error $e")
