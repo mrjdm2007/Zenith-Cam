@@ -14,6 +14,8 @@ import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
 import android.media.ImageReader
 import android.media.MediaRecorder
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
 import android.os.HandlerThread
@@ -355,6 +357,47 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         }
     }
 
+    /**
+     * Measures actual encoded video sample cadence. MediaRecorder's configured FPS is only
+     * a request; this checks the saved MP4 timestamps and logs the measured average.
+     */
+    private fun validateEncodedFrameRate(uri: Uri) {
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(ctx, uri, null)
+            val track = (0 until extractor.trackCount).firstOrNull { i ->
+                extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)?.startsWith("video/") == true
+            } ?: run { DebugLog.w("FPS validation: no video track in $uri"); return }
+            extractor.selectTrack(track)
+            var count = 0L
+            var firstUs = -1L
+            var lastUs = -1L
+            while (true) {
+                val t = extractor.sampleTime
+                if (t < 0L) break
+                if (firstUs < 0L) firstUs = t
+                lastUs = t
+                count++
+                if (!extractor.advance()) break
+            }
+            val measured = if (count > 1 && lastUs > firstUs)
+                (count - 1).toDouble() * 1_000_000.0 / (lastUs - firstUs)
+            else 0.0
+            val fmt = extractor.getTrackFormat(track)
+            val declared = if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE))
+                fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else -1
+            DebugLog.w(
+                "FPS validation: uri=$uri samples=$count durationUs=${(lastUs - firstUs).coerceAtLeast(0)} " +
+                    "measuredAverageFps=${"%.2f".format(java.util.Locale.US, measured)} " +
+                    "containerDeclaredFps=$declared requestedFps=$wantFps"
+            )
+        } catch (e: Exception) {
+            DebugLog.w("FPS validation failed: ${e.message}")
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
     private fun finishRec(restart: Boolean) {
         val r = recorder; val u = recUri
         recording = false; lockNs = 0
@@ -362,7 +405,12 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         if (recStarted) runCatching { r?.stop() }.onFailure { DebugLog.w("stop failed: ${it.message}") }
         recStarted = false; r?.release(); recorder = null; runCatching { recPfd?.close() }; recPfd = null; recUri = null
         u?.let {
-            Storage.done(ctx, it); val lk = look
+            Storage.done(ctx, it)
+            // Validate the encoded video track from sample timestamps, not the requested recorder FPS.
+            Thread {
+                validateEncodedFrameRate(it)
+            }.start()
+            val lk = look
             if (lk != null) { onError("Applying look to video…"); Processor.bakeVideo(ctx, it, lk) { nu -> onSaved(nu, true) } } else onSaved(it, true)
         }
         onRecording(false)
