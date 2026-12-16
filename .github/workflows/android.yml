@@ -2,9 +2,9 @@ name: Android CI
 
 on:
   push:
-    branches: [ main, master ]
+    branches: [ main, master, feature/gxvcam-hfps-diagnostics ]
   pull_request:
-    branches: [ main, master ]
+    branches: [ main, master, feature/gxvcam-hfps-diagnostics ]
   workflow_dispatch:
 
 permissions:
