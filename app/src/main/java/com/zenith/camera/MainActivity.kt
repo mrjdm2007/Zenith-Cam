@@ -36,7 +36,7 @@ class MainActivity : Activity() {
     private lateinit var stabBtn: TextView; private lateinit var afBtn: TextView; private lateinit var aBtn: TextView; private lateinit var bBtn: TextView; private lateinit var rackBtn: TextView
     private lateinit var pro: LinearLayout; private lateinit var lensRow: LinearLayout; private lateinit var focusRow: LinearLayout; private lateinit var focusSeek: SeekBar; private lateinit var focusLabel: TextView
     private lateinit var adj: SeekBar; private lateinit var adjLabel: TextView
-    private lateinit var hdrBtn: TextView; private lateinit var videoHdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
+    private lateinit var hdrBtn: TextView; private lateinit var raw10Btn: TextView; private lateinit var videoHdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
     private lateinit var sInt: SeekBar; private lateinit var sR: SeekBar; private lateinit var sG: SeekBar; private lateinit var sB: SeekBar
     private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false; private var videoMain10On = true
     private lateinit var adjBox: LinearLayout; private lateinit var chipScroll: HorizontalScrollView; private lateinit var expBtn: TextView; private lateinit var flipView: View; private lateinit var settingsPane: LinearLayout
@@ -150,6 +150,7 @@ class MainActivity : Activity() {
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
+        raw10Btn = chip(if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF").apply { setOnClickListener { toggleRaw10() } }
         videoHdrBtn = chip("HEVC10 ON").apply { setOnClickListener {
             if (engine.recording) return@setOnClickListener
             videoMain10On = !videoMain10On
@@ -161,7 +162,7 @@ class MainActivity : Activity() {
             toast(if (videoMain10On) "HEVC Main10 requested: 1080p30" else "Standard video mode")
         } }
         flashBtn = chip("⚡ off").apply { setOnClickListener { cycleFlash() } }
-        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
+        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, raw10Btn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
         root.addView(top, FrameLayout.LayoutParams(M, dp(52), Gravity.TOP))
         timer = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(4), dp(12), dp(4)); visibility = View.GONE; background = pillBg("#E53935") }
         root.addView(timer, FrameLayout.LayoutParams(W, W, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(62) })
@@ -355,9 +356,26 @@ class MainActivity : Activity() {
     }
     /** The screen stays portrait; controls turn to follow the phone, so they are upright in landscape too. */
     private fun rotateUi(o: Int) {
-        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, videoHdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
+        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, raw10Btn, videoHdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
         for (v in vs) { val c = v.rotation; val d = ((-o - c) % 360f + 540f) % 360f - 180f; v.animate().rotation(c + d).setDuration(250).start() }
     }
+    private fun toggleRaw10() {
+        if (video) { toast("RAW10 is photo-only"); return }
+        val l = cur()
+        if (l == null || !engine.supportsRaw10(l)) {
+            raw10Btn.text = "RAW10 N/A"
+            raw10Btn.setTextColor(dim)
+            toast("This camera does not expose RAW10 output")
+            return
+        }
+        engine.raw10Enabled = !engine.raw10Enabled
+        Prefs.put("raw10", if (engine.raw10Enabled) 1 else 0)
+        raw10Btn.text = if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF"
+        raw10Btn.setTextColor(if (engine.raw10Enabled) accent else txt)
+        toast(if (engine.raw10Enabled) "RAW10 photo capture enabled" else "JPEG photo capture enabled")
+        engine.open(l, curZoom)
+    }
+
     private fun settingChip(label: String, value: () -> String, onClick: () -> Unit): TextView {
         val c = chip("$label: ${value()}").apply { setPadding(dp(14), dp(8), dp(14), dp(8)); textSize = 13f }
         c.setOnClickListener { onClick(); c.text = "$label: ${value()}" }; return c
@@ -366,12 +384,7 @@ class MainActivity : Activity() {
         val p = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         fun add(v: View) = p.addView(v, LinearLayout.LayoutParams(M, W).apply { topMargin = dp(6) })
         add(settingChip("Photo format", { if (engine.raw10Enabled) "RAW10" else "JPEG" }) {
-            if (video) { toast("RAW10 is photo-only"); return@settingChip }
-            val l = cur()
-            if (l == null || !engine.supportsRaw10(l)) { toast("This camera does not expose RAW10"); return@settingChip }
-            engine.raw10Enabled = !engine.raw10Enabled
-            toast(if (engine.raw10Enabled) "RAW10 enabled; reopen camera session" else "JPEG enabled")
-            engine.open(l, curZoom)
+            toggleRaw10()
         })
         add(settingChip("JPEG quality", { "${engine.jpegQ}" }) { engine.jpegQ = when (engine.jpegQ) { 90 -> 95; 95 -> 98; else -> 90 }; Prefs.put("jq", engine.jpegQ) })
         add(settingChip("Preview", { if (engine.previewMax >= 1920) "1080p" else "720p" }) { engine.previewMax = if (engine.previewMax >= 1920) 1280 else 1920; Prefs.put("pv", if (engine.previewMax >= 1920) 1080 else 720); engine.setRes(resIdx) })
@@ -461,7 +474,9 @@ class MainActivity : Activity() {
     private fun setVideo(v: Boolean) {
         if (engine.recording) return
         video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
-        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE; videoHdrBtn.visibility = if (v) View.VISIBLE else View.GONE
+        raw10Btn.text = if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF"
+        raw10Btn.setTextColor(if (engine.raw10Enabled) accent else txt)
+        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE; raw10Btn.visibility = if (v) View.GONE else View.VISIBLE; videoHdrBtn.visibility = if (v) View.VISIBLE else View.GONE
         if (v) cur()?.let { loadFps(it) }
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel(); flashIdx = 0; applyFlash()
     }
