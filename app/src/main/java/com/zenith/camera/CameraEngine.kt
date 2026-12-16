@@ -81,6 +81,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     private var faceAf: MeteringRectangle? = null
     @Volatile var hdr = false
     @Volatile var videoHdr = false
+    /** Request a 10-bit HEVC Main10 bitstream at the default 1080p30 video setting.
+     * This does not imply the camera HAL supplied native 10-bit frames. */
+    @Volatile var videoMain10 = false
     // Preserve the user's ordinary video settings while HDR forces 1080p30.
     private var preHdrFps = 30
     private var preHdrUhd = false
@@ -127,6 +130,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             else { wantFps = preHdrFps; uhd = preHdrUhd }
             videoHdr = enabled
             DebugLog.w(if (enabled) "HLG10 video mode: forcing 1920x1080@30" else "HLG10 video mode disabled: restoring ${wantFps}fps")
+            startSession()
+        }
+    }
+
+    /** Select HEVC Main10 encoding and lock video output to 1920x1080 at 30fps. */
+    fun setVideoMain10(enabled: Boolean) = h.post {
+        if (!recording && videoMain10 != enabled) {
+            videoMain10 = enabled
+            if (enabled) { wantFps = 30; uhd = false }
+            DebugLog.w("HEVC Main10 request=$enabled; 1080p30=${enabled}")
             startSession()
         }
     }
@@ -672,7 +685,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     }
 
     private fun vsize(l: Lens): Size {
-        if (videoHdr) {
+        if (videoHdr || videoMain10) {
             val hdrSize = Size(1920, 1080)
             val advertised = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == 1920 && it.height == 1080 } == true
@@ -733,13 +746,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             mr.setOutputFormat(MediaRecorder.OutputFormat.MPEG_4); mr.setOutputFile(pfd.fileDescriptor)
             val avcSupported = encoderSupports("video/avc", vs, wantFps)
             val hevcSupported = encoderSupports("video/hevc", vs, wantFps)
-            val main10 = if (videoHdr) hevcMain10ProfileLevel(vs, wantFps) else null
+            val main10 = if (videoHdr || videoMain10) hevcMain10ProfileLevel(vs, wantFps) else null
             if (videoHdr && (!supportsHlg10(l) || main10 == null)) throw IllegalStateException("HLG 10-bit camera/HEVC Main10 capability unavailable")
-            val useHevc = videoHdr || big || (!avcSupported && hevcSupported)
+            if (videoMain10 && main10 == null) throw IllegalStateException("This device's HEVC encoder does not expose a 1080p30 Main10 profile")
+            val useHevc = videoHdr || videoMain10 || big || (!avcSupported && hevcSupported)
             if (wantFps >= 60) DebugLog.w("Video encoder capability: size=${vs.width}x${vs.height} fps=$wantFps AVC=$avcSupported HEVC=$hevcSupported selected=${if (useHevc) "HEVC" else "AVC"}")
             if (!avcSupported && !hevcSupported) DebugLog.w("No advertised MediaCodec encoder supports ${vs.width}x${vs.height}@$wantFps; MediaRecorder may fail or use a lower cadence")
             mr.setVideoEncoder(if (useHevc) MediaRecorder.VideoEncoder.HEVC else MediaRecorder.VideoEncoder.H264)
-            if (videoHdr && main10 != null) mr.setVideoEncodingProfileLevel(main10.first, main10.second)
+            if ((videoHdr || videoMain10) && main10 != null) mr.setVideoEncodingProfileLevel(main10.first, main10.second)
             if (audio) { mr.setAudioEncoder(MediaRecorder.AudioEncoder.AAC); mr.setAudioEncodingBitRate(128000); mr.setAudioSamplingRate(44100) }
             mr.setVideoSize(vs.width, vs.height); mr.setVideoFrameRate(wantFps)
             mr.setVideoEncodingBitRate(if (wantFps >= 120) 60_000_000 else if (big) (if (wantFps > 30) 80_000_000 else 60_000_000) else (if (wantFps > 30) 28_000_000 else 20_000_000))
@@ -778,10 +792,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             val standard = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_STANDARD)
             val range = trackFormat.getIntegerOrNull(MediaFormat.KEY_COLOR_RANGE)
             val main10Profile = profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-            DebugLog.w("Video format validation: mime=$mime profile=$profile main10=$main10Profile colorTransfer=$transfer colorStandard=$standard colorRange=$range hdrRequested=$videoHdr")
-            if (videoHdr && (!main10Profile || transfer != MediaFormat.COLOR_TRANSFER_HLG)) {
-                DebugLog.w("10-bit HDR validation FAILED: output metadata does not confirm HEVC Main10 + HLG")
-            } else if (videoHdr) DebugLog.w("10-bit HDR validation passed: HEVC Main10 + HLG metadata present")
+            DebugLog.w("Video format validation: mime=$mime profile=$profile main10=$main10Profile colorTransfer=$transfer colorStandard=$standard colorRange=$range main10Requested=$videoMain10 hdrRequested=$videoHdr")
+            if ((videoHdr || videoMain10) && !main10Profile) {
+                DebugLog.w("HEVC Main10 validation FAILED: saved track is not HEVC Main10")
+            } else if (videoHdr && transfer != MediaFormat.COLOR_TRANSFER_HLG) {
+                DebugLog.w("HLG validation FAILED: output metadata does not confirm HLG transfer")
+            } else if (videoHdr) {
+                DebugLog.w("HLG10 validation passed: HEVC Main10 + HLG metadata present")
+            } else if (videoMain10) {
+                DebugLog.w("HEVC Main10 profile is present; native 10-bit camera input is NOT proven because this HAL exposes no standard 10-bit dynamic-range profile")
+            }
             var count = 0L
             var firstUs = -1L
             var lastUs = -1L
@@ -813,13 +833,18 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
                     "samples=$count durationUs=${(lastUs - firstUs).coerceAtLeast(0)} " +
                     "measuredAverageFps=${"%.2f".format(java.util.Locale.US, measured)} declaredFps=$declared " +
                     "profile=$profile HEVCMain10=$isHevcMain10 colorStandard=$colorStandard colorTransfer=$colorTransfer " +
-                    "HLG=$hlg colorRange=$colorRange requestedFps=$wantFps hdrRequested=$videoHdr"
+                    "HLG=$hlg colorRange=$colorRange requestedFps=$wantFps main10Requested=$videoMain10 hdrRequested=$videoHdr"
             )
             if (videoHdr && (!isHevcMain10 || !hlg || width != 1920 || height != 1080 ||
                     abs(measured - 30.0) > 2.0)) {
                 DebugLog.w("HLG10 verification FAILED: output did not prove 1080p30 HEVC Main10 HLG")
             } else if (videoHdr) {
                 DebugLog.w("HLG10 verification PASSED: 1920x1080 ~30fps HEVC Main10 with HLG transfer metadata")
+            } else if (videoMain10 && (!isHevcMain10 || width != 1920 || height != 1080 ||
+                    abs(measured - 30.0) > 2.0)) {
+                DebugLog.w("HEVC Main10 verification FAILED: output did not prove 1080p30 Main10")
+            } else if (videoMain10) {
+                DebugLog.w("HEVC Main10 bitstream verification PASSED at 1080p30; camera-originated 10-bit precision remains unverified")
             }
         } catch (e: Exception) {
             DebugLog.w("FPS validation failed: ${e.message}")
