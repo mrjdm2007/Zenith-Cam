@@ -689,7 +689,7 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             val hdrSize = Size(1920, 1080)
             val advertised = g(l, CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                 ?.getOutputSizes(MediaRecorder::class.java)?.any { it.width == 1920 && it.height == 1080 } == true
-            if (!advertised) throw IllegalStateException("HLG10 requires an advertised 1920x1080 MediaRecorder stream")
+            if (!advertised) throw IllegalStateException("10-bit video mode requires an advertised 1920x1080 MediaRecorder stream")
             return hdrSize
         }
         // The MediaTek SMVR 120fps stream is exactly 1920x1080.
