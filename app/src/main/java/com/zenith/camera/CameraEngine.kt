@@ -109,11 +109,16 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     /** True only when the selected camera advertises an AE FPS range ending at 60. */
     fun supports60(l: Lens): Boolean = supportedAeFpsRanges(l).any { it.upper == 60 }
 
-    /** GXVcam documents HLG 10-bit; that is not proof of HDR10+ dynamic metadata. */
-    fun supportsHlg10(l: Lens): Boolean = Build.VERSION.SDK_INT >= 33 && runCatching {
-        val profiles = chars(l).get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles.orEmpty()
-        DynamicRangeProfiles.HLG10 in profiles
-    }.getOrDefault(false)
+    /**
+     * HLG10 is a combined HDR + 10-bit dynamic-range profile. Keep this main-camera-only:
+     * the requested feature is for the 1x sensor, not a zoom crop or auxiliary lens.
+     */
+    fun supportsHlg10(l: Lens): Boolean = !l.front && l.ratio <= 1.1f &&
+        Build.VERSION.SDK_INT >= 33 && runCatching {
+            val profiles = chars(l).get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)?.supportedProfiles.orEmpty()
+            DynamicRangeProfiles.HLG10 in profiles &&
+                hevcMain10ProfileLevel(Size(1920, 1080), 30) != null
+        }.getOrDefault(false)
 
     fun setVideoHdr(enabled: Boolean) = h.post {
         if (!recording && videoHdr != enabled) {
@@ -498,22 +503,14 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         val rs = chars(l).get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray<Range<Int>>()
         val t = if (mode == Mode.VIDEO) wantFps else 30
         (rs.filter { it.upper == t }.maxByOrNull { it.lower } ?: rs.filter { it.upper == 30 }.maxByOrNull { it.lower })?.let { b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, it) }
-        // Do not activate SMVR on the idle preview request. The vendor mode is applied
-        // only to TEMPLATE_RECORD requests that also target the encoder surface.
-        if (recording && mode == Mode.VIDEO && wantFps == 60) {
+        // The presence of MTK_HFPS_MODE is not a usable capability declaration.
+        // GXVcam's MT6878 notes warn that injecting this key without Motorola's
+        // proprietary HAL session can produce invalid/zero YUV. Do not guess a value.
+        if (recording && mode == Mode.VIDEO && wantFps == 60 && !hfpsRequestLogged) {
             val keyName = "com.mediatek.streamingfeature.hfpsMode"
             val available = runCatching { chars(l).availableCaptureRequestKeys.any { it.name == keyName } }.getOrDefault(false)
-            if (available) {
-                val hfpsKey = CaptureRequest.Key<Int>(keyName, Int::class.javaObjectType)
-                b.set(hfpsKey, 1)
-                if (!hfpsRequestLogged) {
-                    DebugLog.w("MediaTek HFPS request enabled: camera=${l.physicalId ?: l.logicalId} fps=60 hfpsMode=1")
-                    hfpsRequestLogged = true
-                }
-            } else if (!hfpsRequestLogged) {
-                DebugLog.w("MediaTek HFPS request key unavailable for 60fps: camera=${l.physicalId ?: l.logicalId}")
-                hfpsRequestLogged = true
-            }
+            DebugLog.w("MediaTek HFPS diagnostic only: camera=${l.physicalId ?: l.logicalId} requestKeyExposed=$available; no undocumented value injected")
+            hfpsRequestLogged = true
         }
         if (recording && mode == Mode.VIDEO && wantFps >= 120) {
             val size = vsize(l)
@@ -727,6 +724,9 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
         }
     }
 
+    private fun MediaFormat.getIntegerOrNull(key: String): Int? =
+        if (containsKey(key)) runCatching { getInteger(key) }.getOrNull() else null
+
     /**
      * Measures actual encoded video sample cadence. MediaRecorder's configured FPS is only
      * a request; this checks the saved MP4 timestamps and logs the measured average.
@@ -756,11 +756,28 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
             val fmt = extractor.getTrackFormat(track)
             val declared = if (fmt.containsKey(MediaFormat.KEY_FRAME_RATE))
                 fmt.getInteger(MediaFormat.KEY_FRAME_RATE) else -1
+            val width = fmt.getIntegerOrNull(MediaFormat.KEY_WIDTH)
+            val height = fmt.getIntegerOrNull(MediaFormat.KEY_HEIGHT)
+            val profile = fmt.getIntegerOrNull(MediaFormat.KEY_PROFILE)
+            val colorStandard = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_STANDARD)
+            val colorTransfer = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_TRANSFER)
+            val colorRange = fmt.getIntegerOrNull(MediaFormat.KEY_COLOR_RANGE)
+            val isHevcMain10 = fmt.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_VIDEO_HEVC &&
+                profile == MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            val hlg = colorTransfer == MediaFormat.COLOR_TRANSFER_HLG
             DebugLog.w(
-                "FPS validation: uri=$uri samples=$count durationUs=${(lastUs - firstUs).coerceAtLeast(0)} " +
-                    "measuredAverageFps=${"%.2f".format(java.util.Locale.US, measured)} " +
-                    "containerDeclaredFps=$declared requestedFps=$wantFps"
+                "Video file validation: uri=$uri mime=${fmt.getString(MediaFormat.KEY_MIME)} size=${width}x$height " +
+                    "samples=$count durationUs=${(lastUs - firstUs).coerceAtLeast(0)} " +
+                    "measuredAverageFps=${"%.2f".format(java.util.Locale.US, measured)} declaredFps=$declared " +
+                    "profile=$profile HEVCMain10=$isHevcMain10 colorStandard=$colorStandard colorTransfer=$colorTransfer " +
+                    "HLG=$hlg colorRange=$colorRange requestedFps=$wantFps hdrRequested=$videoHdr"
             )
+            if (videoHdr && (!isHevcMain10 || !hlg || width != 1920 || height != 1080 ||
+                    abs(measured - 30.0) > 2.0)) {
+                DebugLog.w("HLG10 verification FAILED: output did not prove 1080p30 HEVC Main10 HLG")
+            } else if (videoHdr) {
+                DebugLog.w("HLG10 verification PASSED: 1920x1080 ~30fps HEVC Main10 with HLG transfer metadata")
+            }
         } catch (e: Exception) {
             DebugLog.w("FPS validation failed: ${e.message}")
         } finally {
