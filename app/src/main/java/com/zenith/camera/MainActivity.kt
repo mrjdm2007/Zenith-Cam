@@ -146,7 +146,7 @@ class MainActivity : Activity() {
         top.addView(TextView(this).apply { text = "ZENITH"; setTextColor(txt); textSize = 14f; letterSpacing = 0.3f; setTypeface(typeface, Typeface.BOLD) }, LinearLayout.LayoutParams(0, W, 1f))
         ratioBtn = chip("4:3").apply { setOnClickListener { if (!engine.recording) { ratioIdx = (ratioIdx + 1) % 3; text = ratioNames[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
         resBtn = chip("MP").apply { setOnClickListener { onRes() } }
-        fpsBtn = chip("30").apply { visibility = View.GONE; setOnClickListener { toggleFps() } }
+        fpsBtn = chip("120fps").apply { visibility = View.GONE; isClickable = false }
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
@@ -357,7 +357,33 @@ class MainActivity : Activity() {
         add(settingChip("Haptics", { if (Prefs.int("hap", 1) == 1) "On" else "Off" }) { Prefs.put("hap", 1 - Prefs.int("hap", 1)) })
         val abModes = listOf(3, 1, 2, 0); val abNames = listOf("Auto", "50 Hz", "60 Hz", "Off")
         add(settingChip("Anti-flicker", { abNames[abModes.indexOf(engine.antiband).coerceAtLeast(0)] }) { engine.setAntibandingMode(abModes[(abModes.indexOf(engine.antiband) + 1) % 4]); Prefs.put("ab", engine.antiband) })
-        add(settingChip("Debug log", { "view" }) { AlertDialog.Builder(this).setTitle("Zenith log").setMessage(DebugLog.tail(this)).setPositiveButton("Close", null).setNeutralButton("Clear") { _, _ -> DebugLog.clear(this) }.show() })
+        add(settingChip("Debug log", { "view" }) {
+            val logText = TextView(this).apply {
+                text = DebugLog.tail(this@MainActivity)
+                setTextColor(txt); textSize = 11f; setPadding(dp(12), dp(10), dp(12), dp(10))
+                setTextIsSelectable(true); typeface = Typeface.MONOSPACE
+            }
+            val scroll = ScrollView(this).apply {
+                addView(logText, ScrollView.LayoutParams(M, W))
+                layoutParams = LinearLayout.LayoutParams(M, dp(360))
+            }
+            val actions = LinearLayout(this).apply { gravity = Gravity.END; orientation = LinearLayout.HORIZONTAL }
+            val copy = chip("COPY LOG").apply {
+                setOnClickListener {
+                    val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Zenith diagnostic log", logText.text))
+                    toast("Log copied")
+                }
+            }
+            val clear = chip("CLEAR").apply {
+                setOnClickListener { DebugLog.clear(this@MainActivity); logText.text = "(empty)"; toast("Log cleared") }
+            }
+            actions.addView(copy); actions.addView(clear)
+            val content = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; addView(scroll); addView(actions)
+            }
+            AlertDialog.Builder(this).setTitle("Zenith log").setView(content).setPositiveButton("Close", null).show()
+        })
         return p
     }
 
@@ -410,6 +436,7 @@ class MainActivity : Activity() {
         if (engine.recording) return
         video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
         fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE
+        if (v) cur()?.let { loadFps(it) }
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel(); flashIdx = 0; applyFlash()
     }
     private fun onShutter() {
@@ -482,37 +509,21 @@ class MainActivity : Activity() {
 
     /** The only advertised 120fps SMVR stream is 1920x1080; force 16:9 before enabling it. */
     private fun ensure120Aspect() {
-        if (!vertical && ratioIdx != 1) {
+        if (ratioIdx != 1) {
             ratioIdx = 1
             ratioBtn.text = ratioNames[ratioIdx]
             Prefs.put("ratio", ratioIdx)
             engine.setRatio(ratioIdx)
-            toast("120fps requires 16:9 (1920×1080)")
         }
     }
 
+    /** Zenith's video mode is dedicated to the phone's advertised 1080p120 SMVR path. */
     private fun loadFps(l: Lens) {
-        val saved = Prefs.fps(l)
-        val f = when (saved) {
-            120 -> if (supports120Ui(l)) 120 else 30
-            60 -> if (engine.supports60(l)) 60 else 30
-            else -> saved.coerceIn(24, 30)
-        }
-        if (f == 120) ensure120Aspect()
-        engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l)
-    }
-    private fun toggleFps() {
-        val l = cur() ?: return
-        val modes = buildList {
-            add(30)
-            if (engine.supports60(l)) add(60)
-            if (supports120Ui(l)) add(120)
-            add(24)
-        }
-        val index = modes.indexOf(engine.wantFps).takeIf { it >= 0 } ?: 0
-        val n = modes[(index + 1) % modes.size]
-        if (n == 120) ensure120Aspect()
-        engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
+        ensure120Aspect()
+        if (!supports120Ui(l)) DebugLog.w("120fps requested for lens without advertised 1080p120 support: camera=${l.physicalId ?: l.logicalId}")
+        engine.setFps(120)
+        fpsBtn.text = "120fps"
+        loadLook(l)
     }
     private fun flipCamera() {
         if (engine.recording) { toast("Can't flip while recording"); return }
