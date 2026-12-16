@@ -36,9 +36,9 @@ class MainActivity : Activity() {
     private lateinit var stabBtn: TextView; private lateinit var afBtn: TextView; private lateinit var aBtn: TextView; private lateinit var bBtn: TextView; private lateinit var rackBtn: TextView
     private lateinit var pro: LinearLayout; private lateinit var lensRow: LinearLayout; private lateinit var focusRow: LinearLayout; private lateinit var focusSeek: SeekBar; private lateinit var focusLabel: TextView
     private lateinit var adj: SeekBar; private lateinit var adjLabel: TextView
-    private lateinit var hdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
+    private lateinit var hdrBtn: TextView; private lateinit var raw10Btn: TextView; private lateinit var videoHdrBtn: TextView; private lateinit var manualPane: LinearLayout; private lateinit var lookPane: LinearLayout
     private lateinit var sInt: SeekBar; private lateinit var sR: SeekBar; private lateinit var sG: SeekBar; private lateinit var sB: SeekBar
-    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false
+    private val presetChips = mutableListOf<TextView>(); private var lookP = Looks.Params(); private var hdrOn = false; private var videoMain10On = true
     private lateinit var adjBox: LinearLayout; private lateinit var chipScroll: HorizontalScrollView; private lateinit var expBtn: TextView; private lateinit var flipView: View; private lateinit var settingsPane: LinearLayout
     private val lookLabels = mutableMapOf<String, TextView>(); private var restored = false; private var uiRot = 0; private var zoomAnim: ValueAnimator? = null
     private lateinit var flashBtn: TextView; private lateinit var timerBtn: TextView; private lateinit var nightBtn: TextView; private lateinit var edge: View; private lateinit var meter: View; private lateinit var countdown: TextView
@@ -67,6 +67,7 @@ class MainActivity : Activity() {
         Prefs.init(this); DebugLog.init(this)
         tv = TextureView(this)
         engine = CameraEngine(this, tv) { m -> DebugLog.w(m); runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() } }
+        engine.raw10Enabled = Prefs.int("raw10", 0) == 1
         minZ = engine.back.firstOrNull()?.ratio ?: 1f
         maxZ = ((engine.back.lastOrNull()?.ratio ?: 1f) * 4f).coerceIn(2f, 10f)
         adjProg[0] = -engine.evRange.lower
@@ -146,12 +147,23 @@ class MainActivity : Activity() {
         top.addView(TextView(this).apply { text = "ZENITH"; setTextColor(txt); textSize = 14f; letterSpacing = 0.3f; setTypeface(typeface, Typeface.BOLD) }, LinearLayout.LayoutParams(0, W, 1f))
         ratioBtn = chip("4:3").apply { setOnClickListener { if (!engine.recording) { ratioIdx = (ratioIdx + 1) % 3; text = ratioNames[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
         resBtn = chip("MP").apply { setOnClickListener { onRes() } }
-        fpsBtn = chip("30").apply { visibility = View.GONE; setOnClickListener { toggleFps() } }
+        fpsBtn = chip("120fps").apply { visibility = View.GONE; isClickable = false }
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
         proBtn = chip("PRO").apply { setOnClickListener { togglePro() } }
         hdrBtn = chip("HDR").apply { setOnClickListener { hdrOn = !hdrOn; engine.hdr = hdrOn; Prefs.put("hdr", if (hdrOn) 1 else 0); setTextColor(if (hdrOn) accent else txt) } }
+        raw10Btn = chip(if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF").apply { setOnClickListener { toggleRaw10() } }
+        videoHdrBtn = chip("HEVC10 ON").apply { setOnClickListener {
+            if (engine.recording) return@setOnClickListener
+            videoMain10On = !videoMain10On
+            engine.setVideoHdr(false)
+            engine.setVideoMain10(videoMain10On)
+            text = if (videoMain10On) "HEVC10 ON" else "HEVC10 OFF"
+            setTextColor(if (videoMain10On) accent else txt)
+            cur()?.let { loadFps(it) }
+            toast(if (videoMain10On) "HEVC Main10 requested: 1080p30" else "Standard video mode")
+        } }
         flashBtn = chip("⚡ off").apply { setOnClickListener { cycleFlash() } }
-        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
+        listOf(ratioBtn, resBtn, fpsBtn, hdrBtn, raw10Btn, videoHdrBtn, flashBtn, gridBtn, proBtn).forEach { top.addView(it) }
         root.addView(top, FrameLayout.LayoutParams(M, dp(52), Gravity.TOP))
         timer = TextView(this).apply { setTextColor(Color.WHITE); textSize = 13f; setPadding(dp(12), dp(4), dp(12), dp(4)); visibility = View.GONE; background = pillBg("#E53935") }
         root.addView(timer, FrameLayout.LayoutParams(W, W, Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply { topMargin = dp(62) })
@@ -230,7 +242,7 @@ class MainActivity : Activity() {
         bottom.addView(expBar, LinearLayout.LayoutParams(M, W)); bottom.layoutTransition = LayoutTransition()
         bottom.addView(modes); bottom.addView(shutterRow, LinearLayout.LayoutParams(M, W))
         root.addView(bottom, FrameLayout.LayoutParams(M, W, Gravity.BOTTOM))
-        setContentView(root); setVideo(false); updateUi(1f); updateChips(); refreshAdj()
+        setContentView(root); setVideo(true); updateUi(1f); updateChips(); refreshAdj()
     }
 
     private fun tintGrid() { gridBtn.setColorFilter(if (grid.style == 0) dim else accent); Toast.makeText(this, "Grid: ${gridNames[grid.style]}", Toast.LENGTH_SHORT).show() }
@@ -238,7 +250,10 @@ class MainActivity : Activity() {
     private fun flashZoom() { zoomToast.text = String.format("%.1fx", curZoom); zoomToast.animate().cancel(); zoomToast.alpha = 1f; zoomToast.animate().alpha(0f).setStartDelay(600).setDuration(300).start() }
     private fun onRes() {
         if (engine.recording) return
-        if (video) { uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel() }
+        if (video) {
+            if (videoMain10On) { toast("HEVC Main10 mode is fixed at 1080p30"); return }
+            uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel()
+        }
         else { val n = engine.photoSizes().size; if (n > 1) { resIdx = (resIdx + 1) % n; engine.setRes(resIdx); Prefs.put("res", resIdx); updateResLabel() } }
     }
 
@@ -342,9 +357,26 @@ class MainActivity : Activity() {
     }
     /** The screen stays portrait; controls turn to follow the phone, so they are upright in landscape too. */
     private fun rotateUi(o: Int) {
-        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
+        val vs = mutableListOf<View>(ratioBtn, resBtn, fpsBtn, hdrBtn, raw10Btn, videoHdrBtn, flashBtn, gridBtn, proBtn, thumb, flipView, expBtn); vs += pills.map { it.first }
         for (v in vs) { val c = v.rotation; val d = ((-o - c) % 360f + 540f) % 360f - 180f; v.animate().rotation(c + d).setDuration(250).start() }
     }
+    private fun toggleRaw10() {
+        if (video) { toast("RAW10 is photo-only"); return }
+        val l = cur()
+        if (l == null || !engine.supportsRaw10(l)) {
+            raw10Btn.text = "RAW10 N/A"
+            raw10Btn.setTextColor(dim)
+            toast("This camera does not expose RAW10 output")
+            return
+        }
+        engine.raw10Enabled = !engine.raw10Enabled
+        Prefs.put("raw10", if (engine.raw10Enabled) 1 else 0)
+        raw10Btn.text = if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF"
+        raw10Btn.setTextColor(if (engine.raw10Enabled) accent else txt)
+        toast(if (engine.raw10Enabled) "RAW10 photo capture enabled" else "JPEG photo capture enabled")
+        engine.open(l, curZoom)
+    }
+
     private fun settingChip(label: String, value: () -> String, onClick: () -> Unit): TextView {
         val c = chip("$label: ${value()}").apply { setPadding(dp(14), dp(8), dp(14), dp(8)); textSize = 13f }
         c.setOnClickListener { onClick(); c.text = "$label: ${value()}" }; return c
@@ -352,12 +384,44 @@ class MainActivity : Activity() {
     private fun buildSettingsPane(): LinearLayout {
         val p = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE }
         fun add(v: View) = p.addView(v, LinearLayout.LayoutParams(M, W).apply { topMargin = dp(6) })
+        add(settingChip("Photo format", { if (engine.raw10Enabled) "RAW10" else "JPEG" }) {
+            toggleRaw10()
+        })
         add(settingChip("JPEG quality", { "${engine.jpegQ}" }) { engine.jpegQ = when (engine.jpegQ) { 90 -> 95; 95 -> 98; else -> 90 }; Prefs.put("jq", engine.jpegQ) })
         add(settingChip("Preview", { if (engine.previewMax >= 1920) "1080p" else "720p" }) { engine.previewMax = if (engine.previewMax >= 1920) 1280 else 1920; Prefs.put("pv", if (engine.previewMax >= 1920) 1080 else 720); engine.setRes(resIdx) })
         add(settingChip("Haptics", { if (Prefs.int("hap", 1) == 1) "On" else "Off" }) { Prefs.put("hap", 1 - Prefs.int("hap", 1)) })
         val abModes = listOf(3, 1, 2, 0); val abNames = listOf("Auto", "50 Hz", "60 Hz", "Off")
         add(settingChip("Anti-flicker", { abNames[abModes.indexOf(engine.antiband).coerceAtLeast(0)] }) { engine.setAntibandingMode(abModes[(abModes.indexOf(engine.antiband) + 1) % 4]); Prefs.put("ab", engine.antiband) })
-        add(settingChip("Debug log", { "view" }) { AlertDialog.Builder(this).setTitle("Zenith log").setMessage(DebugLog.tail(this)).setPositiveButton("Close", null).setNeutralButton("Clear") { _, _ -> DebugLog.clear(this) }.show() })
+        add(settingChip("Debug log", { "view" }) {
+            val logText = TextView(this).apply {
+                text = DebugLog.tail(this@MainActivity)
+                setTextColor(txt); textSize = 11f; setPadding(dp(12), dp(10), dp(12), dp(10))
+                setTextIsSelectable(true); typeface = Typeface.MONOSPACE
+            }
+            val scroll = ScrollView(this).apply {
+                addView(logText, ViewGroup.LayoutParams(M, W))
+                layoutParams = LinearLayout.LayoutParams(M, dp(360))
+            }
+            val actions = LinearLayout(this).apply { gravity = Gravity.END; orientation = LinearLayout.HORIZONTAL }
+            val copy = chip("COPY LOG").apply {
+                setOnClickListener {
+                    // Refresh from disk at copy time so entries written after the dialog opened are included.
+                    val latestLog = DebugLog.tail(this@MainActivity)
+                    logText.text = latestLog
+                    val clipboard = getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager
+                    clipboard.setPrimaryClip(android.content.ClipData.newPlainText("Zenith diagnostic log", latestLog))
+                    toast("Latest log copied")
+                }
+            }
+            val clear = chip("CLEAR").apply {
+                setOnClickListener { DebugLog.clear(this@MainActivity); logText.text = "(empty)"; toast("Log cleared") }
+            }
+            actions.addView(copy); actions.addView(clear)
+            val content = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; addView(scroll); addView(actions)
+            }
+            AlertDialog.Builder(this).setTitle("Zenith log").setView(content).setPositiveButton("Close", null).show()
+        })
         return p
     }
 
@@ -399,7 +463,9 @@ class MainActivity : Activity() {
         }
     }
     private fun updateResLabel() {
-        resBtn.text = if (video) (if (uhd) "4K" else "HD") else engine.photoSizes().getOrNull(resIdx)?.let { "${(it.width * it.height / 1e6).roundToInt()}MP" } ?: "MP"
+        resBtn.text = if (video) {
+            if (videoMain10On) "1080p" else if (uhd) "4K" else "HD"
+        } else engine.photoSizes().getOrNull(resIdx)?.let { "${(it.width * it.height / 1e6).roundToInt()}MP" } ?: "MP"
     }
     /** Vertical video: no ratio selector and no phi (Fibonacci) guide. */
     private fun updateVertical() {
@@ -409,7 +475,10 @@ class MainActivity : Activity() {
     private fun setVideo(v: Boolean) {
         if (engine.recording) return
         video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
-        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE
+        raw10Btn.text = if (engine.raw10Enabled) "RAW10 ON" else "RAW10 OFF"
+        raw10Btn.setTextColor(if (engine.raw10Enabled) accent else txt)
+        fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE; raw10Btn.visibility = if (v) View.GONE else View.VISIBLE; videoHdrBtn.visibility = if (v) View.VISIBLE else View.GONE
+        if (v) cur()?.let { loadFps(it) }
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel(); flashIdx = 0; applyFlash()
     }
     private fun onShutter() {
@@ -475,11 +544,47 @@ class MainActivity : Activity() {
     }
 
     private fun cur() = if (isFront) engine.front else activeLens
-    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l) }
-    private fun toggleFps() {
-        val l = cur() ?: return
-        val n = when (engine.wantFps) { 30 -> if (engine.supports60(l)) 60 else 24; 60 -> 24; else -> 30 }
-        engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
+    private fun supports120Ui(l: Lens): Boolean {
+        val size = android.util.Size(1920, 1080)
+        return engine.supportsHighSpeed(l, size, 120) || engine.supportsRegularFps(l, size, 120) || engine.supportedSmvrMode(l, size, 120) != null
+    }
+
+    /** The only advertised 120fps SMVR stream is 1920x1080; force 16:9 before enabling it. */
+    private fun ensure120Aspect() {
+        if (ratioIdx != 1) {
+            ratioIdx = 1
+            ratioBtn.text = ratioNames[ratioIdx]
+            Prefs.put("ratio", ratioIdx)
+            engine.setRatio(ratioIdx)
+        }
+    }
+
+    /** Default video configuration is 1080p30 HEVC Main10. */
+    private fun loadFps(l: Lens) {
+        ensure120Aspect()
+        val telephoto = !l.front && l.ratio >= 2.5f
+        val targetFps = if (videoMain10On) 30 else if (telephoto) 60 else 120
+        engine.setVideoHdr(false)
+        engine.setVideoMain10(videoMain10On)
+        if (videoMain10On) {
+            fpsBtn.text = "30fps"
+            resBtn.text = "1080p"
+            DebugLog.w("Default video request: 1920x1080@30 HEVC Main10; camera-native 10-bit support must be verified from HAL/session output")
+        } else if (telephoto) {
+            val size = engine.supportedVideoSize(l, 60)
+            if (size == null) {
+                DebugLog.w("Telephoto 60fps unavailable: camera=${l.physicalId ?: l.logicalId} AE_FPS=${engine.supportedAeFpsRanges(l)}")
+                toast("Telephoto 60fps is not advertised by this camera")
+            } else {
+                DebugLog.w("Telephoto 60fps available: camera=${l.physicalId ?: l.logicalId} size=${size.width}x${size.height}")
+            }
+        } else if (!supports120Ui(l)) {
+            DebugLog.w("120fps requested for lens without advertised 1080p120 support: camera=${l.physicalId ?: l.logicalId}")
+        }
+        engine.setFps(targetFps)
+        fpsBtn.text = "${targetFps}fps"
+        updateResLabel()
+        loadLook(l)
     }
     private fun flipCamera() {
         if (engine.recording) { toast("Can't flip while recording"); return }
