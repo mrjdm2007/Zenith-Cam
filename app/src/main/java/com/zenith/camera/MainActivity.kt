@@ -61,19 +61,31 @@ class MainActivity : Activity() {
     private val wbNames = mapOf(1 to "Auto", 5 to "Daylight", 6 to "Cloudy", 2 to "Tungsten", 3 to "Fluor.", 8 to "Shade")
     private val ratioNames = listOf("4:3", "16:9", "16:10"); private val gridNames = listOf("Off", "3×3", "φ", "Spiral")
 
+    // ---- CLAUDE TESTING state ----
+    private lateinit var lab: TestLab; private lateinit var testBox: ScrollView; private lateinit var testHint: TextView; private lateinit var testStatus: TextView
+    private var tLens: Lens? = null; private var tH = 1080; private var tFps = 30; private var tMethod = TMethod.AUTO; private var tDr = TestLab.STD
+    private var tOn = false; private var tEis = false; private var lastToast: Toast? = null
+    private fun isRec() = engine.recording || lab.active
+
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         Prefs.init(this); DebugLog.init(this)
         tv = TextureView(this)
         engine = CameraEngine(this, tv) { m -> DebugLog.w(m); runOnUiThread { Toast.makeText(this, m, Toast.LENGTH_SHORT).show() } }
+        lab = TestLab(this, getSystemService(android.hardware.camera2.CameraManager::class.java), tv) { m -> testSay(m) }
         minZ = engine.back.firstOrNull()?.ratio ?: 1f
         maxZ = ((engine.back.lastOrNull()?.ratio ?: 1f) * 4f).coerceIn(2f, 10f)
         adjProg[0] = -engine.evRange.lower
         buildUi()
         engine.onPreview = { s: Size -> runOnUiThread { val w = resources.displayMetrics.widthPixels; stage.layoutParams = FrameLayout.LayoutParams(w, w * s.width / s.height, Gravity.TOP).apply { topMargin = dp(52) } } }
         engine.onSaved = { u, v -> lastUri = u; lastIsVideo = v; loadThumb(u) }
-        engine.onRecording = { r -> runOnUiThread { setShutter(r); edge.visibility = if (r) View.VISIBLE else View.GONE; meter.visibility = if (r) View.VISIBLE else View.GONE; if (r) ui.post(meterTick) else ui.removeCallbacks(meterTick); if (r) { secs = 0; timer.text = "●  00:00"; timer.visibility = View.VISIBLE; ui.postDelayed(tick, 1000) } else { ui.removeCallbacks(tick); timer.visibility = View.GONE } } }
+        lab.onPreview = { s: Size -> engine.onPreview(s) }
+        lab.onState = { r -> runOnUiThread { recUi(r) } }
+        lab.onSaved = { u -> lastUri = u; lastIsVideo = true; loadThumb(u) }
+        lab.onFps = { f, m -> runOnUiThread { testStatus.text = "Recording via $m: %.1f fps measured".format(f) } }
+        lab.onEnd = { runOnUiThread { resumeCamera() } }
+        engine.onRecording = { r -> runOnUiThread { recUi(r) } }
         engine.onSession = { runOnUiThread { updateResLabel(); refreshAdj(); updateStab(); restoreOnce() } }
         engine.onReadout = { iso, ns, fd -> runOnUiThread { readout(iso, ns, fd) } }
         orient = object : OrientationEventListener(this) {
@@ -102,6 +114,8 @@ class MainActivity : Activity() {
         }
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) requestPermissions(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO), 1)
     }
+
+    private fun recUi(r: Boolean) { setShutter(r); edge.visibility = if (r) View.VISIBLE else View.GONE; meter.visibility = if (r) View.VISIBLE else View.GONE; if (r) ui.post(meterTick) else ui.removeCallbacks(meterTick); if (r) { secs = 0; timer.text = "●  00:00"; timer.visibility = View.VISIBLE; ui.postDelayed(tick, 1000) } else { ui.removeCallbacks(tick); timer.visibility = View.GONE } }
 
     private fun chip(t: String) = TextView(this).apply { text = t; textSize = 12f; setTextColor(txt); gravity = Gravity.CENTER; setPadding(dp(8), dp(6), dp(8), dp(6)); background = pillBg("#1E1E22"); layoutParams = LinearLayout.LayoutParams(W, W).apply { setMargins(dp(3), 0, dp(3), 0) } }
     private fun roundBtn(t: String, size: Int = 40, sz: Float = 12f) = TextView(this).apply { text = t; textSize = sz; setTextColor(txt); gravity = Gravity.CENTER; background = oval("#26262B"); layoutParams = LinearLayout.LayoutParams(dp(size), dp(size)).apply { setMargins(dp(5), 0, dp(5), 0) } }
@@ -144,7 +158,7 @@ class MainActivity : Activity() {
         // top bar
         val top = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL; setPadding(dp(18), 0, dp(10), 0) }
         top.addView(TextView(this).apply { text = "ZENITH"; setTextColor(txt); textSize = 14f; letterSpacing = 0.3f; setTypeface(typeface, Typeface.BOLD) }, LinearLayout.LayoutParams(0, W, 1f))
-        ratioBtn = chip("4:3").apply { setOnClickListener { if (!engine.recording) { ratioIdx = (ratioIdx + 1) % 3; text = ratioNames[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
+        ratioBtn = chip("4:3").apply { setOnClickListener { if (!isRec()) { ratioIdx = (ratioIdx + 1) % 3; text = ratioNames[ratioIdx]; Prefs.put("ratio", ratioIdx); resIdx = 0; engine.setRatio(ratioIdx) } } }
         resBtn = chip("MP").apply { setOnClickListener { onRes() } }
         fpsBtn = chip("30").apply { visibility = View.GONE; setOnClickListener { toggleFps() } }
         gridBtn = icon(R.drawable.ic_grid, 36).apply { layoutParams = LinearLayout.LayoutParams(dp(36), dp(36)); setOnClickListener { grid.style = (grid.style + 1) % 4; Prefs.put("grid", grid.style); tintGrid(); updateVertical() } }
@@ -192,10 +206,12 @@ class MainActivity : Activity() {
         tabL.setOnClickListener { manualPane.visibility = View.GONE; lookPane.visibility = View.VISIBLE; tabL.setTextColor(accent); tabM.setTextColor(txt) }
         tabRow.addView(tabM); tabRow.addView(tabL)
         settingsPane = buildSettingsPane(); val tabS = chip("SETTINGS")
-        val panes = listOf(manualPane, lookPane, settingsPane); val tabs = listOf(tabM, tabL, tabS)
+        testBox = buildTestPane(); val tabT = chip("CLAUDE TESTING")
+        val panes = listOf<View>(manualPane, lookPane, settingsPane, testBox); val tabs = listOf(tabM, tabL, tabS, tabT)
         tabs.forEachIndexed { i, t -> t.setOnClickListener { panes.forEachIndexed { j, p -> p.visibility = if (i == j) View.VISIBLE else View.GONE }; tabs.forEachIndexed { j, x -> x.setTextColor(if (i == j) accent else txt) } } }
-        tabRow.addView(tabS); pro.layoutTransition = LayoutTransition()
-        pro.addView(tabRow); pro.addView(manualPane); pro.addView(lookPane); pro.addView(settingsPane)
+        tabRow.addView(tabS); tabRow.addView(tabT); pro.layoutTransition = LayoutTransition()
+        pro.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; isFillViewport = true; addView(tabRow) })
+        pro.addView(manualPane); pro.addView(lookPane); pro.addView(settingsPane); pro.addView(testBox)
 
         // lens selector (floating pill)
         lensRow = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(dp(6), dp(5), dp(6), dp(5)); background = pillBg("#A6000000", 26) }
@@ -237,7 +253,7 @@ class MainActivity : Activity() {
     private fun togglePro() { val open = pro.visibility != View.VISIBLE; pro.visibility = if (open) View.VISIBLE else View.GONE; proBtn.setTextColor(if (open) accent else txt); if (!open) { sel = 0; updateChips(); refreshAdj() } }
     private fun flashZoom() { zoomToast.text = String.format("%.1fx", curZoom); zoomToast.animate().cancel(); zoomToast.alpha = 1f; zoomToast.animate().alpha(0f).setStartDelay(600).setDuration(300).start() }
     private fun onRes() {
-        if (engine.recording) return
+        if (isRec()) return
         if (video) { uhd = !uhd; engine.setUhd(uhd); Prefs.put("uhd", if (uhd) 1 else 0); updateResLabel() }
         else { val n = engine.photoSizes().size; if (n > 1) { resIdx = (resIdx + 1) % n; engine.setRes(resIdx); Prefs.put("res", resIdx); updateResLabel() } }
     }
@@ -337,7 +353,7 @@ class MainActivity : Activity() {
     private fun animateZoom(target: Float) {
         zoomAnim?.cancel()
         val t = target.coerceIn(minZ, maxZ)
-        if (engine.recording && lensFor(t) != activeLens) { toast("Lens can't change while recording"); return }
+        if (isRec() && lensFor(t) != activeLens) { toast("Lens can't change while recording"); return }
         zoomAnim = ValueAnimator.ofFloat(curZoom, t).apply { duration = 320; addUpdateListener { applyZoom(it.animatedValue as Float) }; start() }
     }
     /** The screen stays portrait; controls turn to follow the phone, so they are upright in landscape too. */
@@ -359,6 +375,71 @@ class MainActivity : Activity() {
         add(settingChip("Anti-flicker", { abNames[abModes.indexOf(engine.antiband).coerceAtLeast(0)] }) { engine.setAntibandingMode(abModes[(abModes.indexOf(engine.antiband) + 1) % 4]); Prefs.put("ab", engine.antiband) })
         add(settingChip("Debug log", { "view" }) { AlertDialog.Builder(this).setTitle("Zenith log").setMessage(DebugLog.tail(this)).setPositiveButton("Close", null).setNeutralButton("Clear") { _, _ -> DebugLog.clear(this) }.show() })
         return p
+    }
+
+    // ---- CLAUDE TESTING: experimental video modes (24/60/120 fps, 4K, 10-bit) ----
+    private fun tSize() = if (tH == 2160) Size(3840, 2160) else Size(1920, 1080)
+    private fun lensLabel(l: Lens) = String.format("%.1f", l.ratio).removeSuffix(".0") + "x · id" + l.logicalId
+    private fun testSay(m: String) = runOnUiThread { testStatus.text = m; lastToast?.cancel(); lastToast = Toast.makeText(this, m, Toast.LENGTH_LONG).also { it.show() } }
+    private fun choiceRow(title: String, labels: List<String>, sel: () -> Int, pick: (Int) -> Unit): View {
+        val holder = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        val cs = mutableListOf<TextView>()
+        fun paint() = cs.forEachIndexed { i, c -> c.background = pillBg(if (i == sel()) "#3A3A3F" else "#1E1E22"); c.setTextColor(if (i == sel()) accent else txt) }
+        labels.forEachIndexed { i, t -> val c = chip(t).apply { textSize = 11f; setOnClickListener { pick(i); paint(); refreshTest() } }; cs += c; holder.addView(c) }
+        paint()
+        val row = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        row.addView(TextView(this).apply { text = title; setTextColor(dim); textSize = 11f; minWidth = dp(46) })
+        row.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(holder) }, LinearLayout.LayoutParams(0, W, 1f))
+        return row
+    }
+    private fun buildTestPane(): ScrollView {
+        val p = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        fun add(v: View, top: Int = 6) = p.addView(v, LinearLayout.LayoutParams(M, W).apply { topMargin = dp(top) })
+        tLens = engine.back.firstOrNull { it.ratio == 1f } ?: engine.back.firstOrNull()
+        tH = if (Prefs.int("t_h", 1080) == 2160) 2160 else 1080; tFps = Prefs.int("t_fps", 30).let { if (it in listOf(24, 30, 60, 120)) it else 30 }
+        tMethod = TMethod.values().getOrElse(Prefs.int("t_m", 0)) { TMethod.AUTO }
+        tDr = Prefs.int("t_dr", 1).toLong().let { if (it in listOf(1L, 2L, 4L, 8L)) it else TestLab.STD }; tEis = Prefs.int("t_eis", 0) == 1
+        val drVals = listOf(TestLab.STD, TestLab.HLG, TestLab.HDR10, TestLab.HDR10P); val fpsVals = listOf(24, 30, 60, 120)
+        add(TextView(this).apply { text = "CLAUDE TESTING"; setTextColor(accent); textSize = 12f; letterSpacing = 0.15f; setTypeface(typeface, Typeface.BOLD) }, 0)
+        add(TextView(this).apply { text = "Experimental video modes. Turn Test mode on, pick lens / size / fps / bit depth, then press the VIDEO shutter. The app measures the real frame rate and only keeps a method that truly delivers it. Motorola lists 120 fps for the main lens only and 30 fps for the ultrawide, so 60 fps there may be refused by the hardware; this panel tells you."; setTextColor(dim); textSize = 10f }, 2)
+        add(choiceRow("Lens", engine.back.map { lensLabel(it) }, { engine.back.indexOf(tLens).coerceAtLeast(0) }, { tLens = engine.back[it] }))
+        add(choiceRow("Size", listOf("1080p", "4K"), { if (tH == 2160) 1 else 0 }, { tH = if (it == 1) 2160 else 1080 }))
+        add(choiceRow("FPS", fpsVals.map { "$it" }, { fpsVals.indexOf(tFps).coerceAtLeast(0) }, { tFps = fpsVals[it] }))
+        add(choiceRow("Depth", listOf("8-bit", "10-bit HLG", "HDR10", "HDR10+"), { drVals.indexOf(tDr).coerceAtLeast(0) }, { tDr = drVals[it] }))
+        add(choiceRow("Method", TMethod.values().map { it.label }, { tMethod.ordinal }, { tMethod = TMethod.values()[it] }))
+        testHint = TextView(this).apply { setTextColor(dim); textSize = 10f }; add(testHint, 4)
+        add(settingChip("Test mode", { if (tOn) "ON" else "OFF" }) { toggleTest() })
+        add(settingChip("Stabilisation", { if (tEis) "EIS on (can cap fps)" else "off" }) { tEis = !tEis; refreshTest() })
+        add(settingChip("Camera info", { "all lenses" }) { showDump() })
+        testStatus = TextView(this).apply { setTextColor(txt); textSize = 11f; text = "Ready" }; add(testStatus, 6)
+        refreshTest()
+        return ScrollView(this).apply { visibility = View.GONE; addView(p); layoutParams = LinearLayout.LayoutParams(M, dp(260)) }
+    }
+    private fun refreshTest() {
+        Prefs.put("t_h", tH); Prefs.put("t_fps", tFps); Prefs.put("t_m", tMethod.ordinal); Prefs.put("t_dr", tDr.toInt()); Prefs.put("t_eis", if (tEis) 1 else 0)
+        val l = tLens ?: return
+        testHint.text = runCatching { lab.hint(l, tSize(), tFps, tDr) }.getOrDefault("")
+        updateTestBadge()
+    }
+    private fun updateTestBadge() {
+        fpsBtn.text = if (tOn) "🧪$tFps" else "${engine.wantFps}fps"; fpsBtn.setTextColor(if (tOn) accent else txt)
+    }
+    private fun toggleTest() {
+        tOn = !tOn; if (tOn && !video) setVideo(true)
+        updateTestBadge(); toast(if (tOn) "Test mode on: the VIDEO shutter uses the CLAUDE TESTING settings" else "Test mode off")
+    }
+    private fun testFire() {
+        if (lab.active) { lab.stop(); return }
+        val l = tLens ?: run { toast("No lens available"); return }
+        val sz = tSize(); val f = tFps; val m = tMethod; val o = engine.orientation; val e = tEis; val dr = tDr
+        testStatus.text = "Starting…"
+        engine.release { lab.start(l, sz, f, m, o, e, dr) }
+    }
+    private fun showDump() {
+        val t = engine.back.joinToString("\n\n") { lab.describe(it) }; DebugLog.w("CAMERA INFO\n$t")
+        val body = TextView(this).apply { text = t; textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(dp(16), dp(8), dp(16), dp(8)) }
+        AlertDialog.Builder(this).setTitle("Camera info").setView(ScrollView(this).apply { addView(body) }).setPositiveButton("Close", null)
+            .setNeutralButton("Share") { _, _ -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "Share camera info")) }.show()
     }
 
     // ---- focus ----
@@ -407,14 +488,14 @@ class MainActivity : Activity() {
         grid.visibility = if (video && vertical && grid.style >= 2) View.GONE else View.VISIBLE
     }
     private fun setVideo(v: Boolean) {
-        if (engine.recording) return
+        if (isRec()) return
         video = v; photoTab.setTextColor(if (v) dim else accent); videoTab.setTextColor(if (v) accent else dim)
         fpsBtn.visibility = if (v) View.VISIBLE else View.GONE; hdrBtn.visibility = if (v) View.GONE else View.VISIBLE
         setShutter(false); engine.setMode(if (v) Mode.VIDEO else Mode.PHOTO); updateVertical(); updateResLabel(); flashIdx = 0; applyFlash()
     }
     private fun onShutter() {
         if (counting) { counting = false; countdown.visibility = View.GONE; return }   // tap again cancels the timer
-        val delay = if (video && engine.recording) 0 else timerSecs
+        val delay = if (video && isRec()) 0 else timerSecs
         if (delay > 0) { counting = true; countDown(delay); return }
         fire()
     }
@@ -426,6 +507,7 @@ class MainActivity : Activity() {
         ui.postDelayed({ countDown(n - 1) }, 1000)
     }
     private fun fire() {
+        if (video && (tOn || lab.active)) { testFire(); return }
         if (video) engine.toggleRecord() else { engine.capture(); flash.animate().cancel(); flash.alpha = 0.6f; flash.animate().alpha(0f).setDuration(140).start() }
     }
     /** Photo: off / auto / on. Video: torch off / on. */
@@ -458,7 +540,7 @@ class MainActivity : Activity() {
         if (isFront) { engine.setZoom(zz.coerceAtLeast(1f)); updateUi(zz); return }
         val l = lensFor(zz) ?: return
         if (l != activeLens) {
-            if (engine.recording) { toast("Lens can't change while recording"); return }
+            if (isRec()) { toast("Lens can't change while recording"); return }
             if (mf) setMf(false)
             activeLens = l; loadFps(l); engine.open(l, zz)
         } else engine.setZoom(zz)
@@ -475,14 +557,15 @@ class MainActivity : Activity() {
     }
 
     private fun cur() = if (isFront) engine.front else activeLens
-    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l) }
+    private fun loadFps(l: Lens) { val f = Prefs.fps(l).let { if (it == 60 && !engine.supports60(l)) 30 else it }; engine.wantFps = f; fpsBtn.text = "${f}fps"; loadLook(l); updateTestBadge() }
     private fun toggleFps() {
+        if (tOn) { toast("Test mode is on: change fps in CLAUDE TESTING"); return }
         val l = cur() ?: return
         val n = when (engine.wantFps) { 30 -> if (engine.supports60(l)) 60 else 24; 60 -> 24; else -> 30 }
         engine.setFps(n); Prefs.setFps(l, n); fpsBtn.text = "${n}fps"
     }
     private fun flipCamera() {
-        if (engine.recording) { toast("Can't flip while recording"); return }
+        if (isRec()) { toast("Can't flip while recording"); return }
         isFront = !isFront; if (mf) setMf(false)
         tv.scaleX = if (isFront) -1f else 1f            // mirrored selfie preview (saved files are not mirrored)
         lensRow.visibility = if (isFront) View.INVISIBLE else View.VISIBLE
@@ -490,11 +573,12 @@ class MainActivity : Activity() {
         updateUi(1f)
     }
     private fun resumeCamera() {
+        if (lab.active) return   // the testing lab still owns the camera; it calls this again when done
         if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED || !tv.isAvailable) return
         isFront = false; tv.scaleX = 1f; lensRow.visibility = View.VISIBLE; activeLens = null; applyZoom(1f)   // always opens at 1x on the main lens
     }
 
     override fun onRequestPermissionsResult(c: Int, p: Array<out String>, r: IntArray) { resumeCamera() }
     override fun onResume() { super.onResume(); orient.enable(); resumeCamera() }
-    override fun onPause() { orient.disable(); engine.close(); activeLens = null; super.onPause() }
+    override fun onPause() { orient.disable(); lab.stop(); engine.close(); activeLens = null; super.onPause() }
 }

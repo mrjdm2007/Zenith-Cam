@@ -17,7 +17,7 @@ object Storage {
         }
         return c.contentResolver.insert(base, v)!!
     }
-    fun newVideo(c: Context) = insert(c, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "ZEN_${stamp()}.mp4", "video/mp4")
+    fun newVideo(c: Context, tag: String = "") = insert(c, MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "ZEN${tag}_${stamp()}.mp4", "video/mp4")
     fun done(c: Context, u: Uri) { c.contentResolver.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) }
     fun saveJpeg(c: Context, b: ByteArray): Uri {
         val u = insert(c, MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "ZEN_${stamp()}.jpg", "image/jpeg")

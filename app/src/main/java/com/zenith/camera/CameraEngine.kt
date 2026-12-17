@@ -135,6 +135,8 @@ class CameraEngine(private val ctx: Context, private val tv: TextureView, privat
     fun setMode(m: Mode) = h.post { if (!recording) { mode = m; af = null; startSession() } }
     fun setRatio(r: Int) = h.post { if (!recording) { ratio = r; resIdx = 0; startSession() } }
     fun close() = h.post { closeAll() }
+    /** Closes the camera on the engine thread, then runs [then]. The testing lab needs exclusive access to a lens. */
+    fun release(then: () -> Unit) = h.post { closeAll(); then() }
     fun toggleRecord() = h.post { if (recording) finishRec(true) else if (mode == Mode.VIDEO) startRec() }
 
     private fun closeAll() {
