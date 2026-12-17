@@ -62,7 +62,7 @@ class MainActivity : Activity() {
     private val ratioNames = listOf("4:3", "16:9", "16:10"); private val gridNames = listOf("Off", "3×3", "φ", "Spiral")
 
     // ---- CLAUDE TESTING state ----
-    private lateinit var lab: TestLab; private lateinit var testBox: ScrollView; private lateinit var testHint: TextView; private lateinit var testStatus: TextView
+    private lateinit var lab: TestLab; private lateinit var testBox: ScrollView; private lateinit var testHint: TextView; private lateinit var testStatus: TextView; private lateinit var customEdit: EditText
     private var tLens: Lens? = null; private var tH = 1080; private var tFps = 30; private var tMethod = TMethod.AUTO; private var tDr = TestLab.STD
     private var tOn = false; private var tEis = false; private var lastToast: Toast? = null
     private fun isRec() = engine.recording || lab.active
@@ -378,7 +378,7 @@ class MainActivity : Activity() {
     }
 
     // ---- CLAUDE TESTING: experimental video modes (24/60/120 fps, 4K, 10-bit) ----
-    private fun tSize() = if (tH == 2160) Size(3840, 2160) else Size(1920, 1080)
+    private fun tSize() = when (tH) { 2160 -> Size(3840, 2160); 720 -> Size(1280, 720); else -> Size(1920, 1080) }
     private fun lensLabel(l: Lens) = String.format("%.1f", l.ratio).removeSuffix(".0") + "x · id" + l.logicalId
     private fun testSay(m: String) = runOnUiThread { testStatus.text = m; lastToast?.cancel(); lastToast = Toast.makeText(this, m, Toast.LENGTH_LONG).also { it.show() } }
     private fun choiceRow(title: String, labels: List<String>, sel: () -> Int, pick: (Int) -> Unit): View {
@@ -396,26 +396,43 @@ class MainActivity : Activity() {
         val p = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         fun add(v: View, top: Int = 6) = p.addView(v, LinearLayout.LayoutParams(M, W).apply { topMargin = dp(top) })
         tLens = engine.back.firstOrNull { it.ratio == 1f } ?: engine.back.firstOrNull()
-        tH = if (Prefs.int("t_h", 1080) == 2160) 2160 else 1080; tFps = Prefs.int("t_fps", 30).let { if (it in listOf(24, 30, 60, 120)) it else 30 }
+        tH = Prefs.int("t_h", 1080).let { if (it in listOf(720, 1080, 2160)) it else 1080 }; tFps = Prefs.int("t_fps", 30).let { if (it in listOf(24, 30, 60, 120, 240)) it else 30 }
         tMethod = TMethod.values().getOrElse(Prefs.int("t_m", 0)) { TMethod.AUTO }
         tDr = Prefs.int("t_dr", 1).toLong().let { if (it in listOf(1L, 2L, 4L, 8L)) it else TestLab.STD }; tEis = Prefs.int("t_eis", 0) == 1
-        val drVals = listOf(TestLab.STD, TestLab.HLG, TestLab.HDR10, TestLab.HDR10P); val fpsVals = listOf(24, 30, 60, 120)
+        val drVals = listOf(TestLab.STD, TestLab.HLG, TestLab.HDR10, TestLab.HDR10P); val fpsVals = listOf(24, 30, 60, 120, 240); val hVals = listOf(720, 1080, 2160)
         add(TextView(this).apply { text = "CLAUDE TESTING"; setTextColor(accent); textSize = 12f; letterSpacing = 0.15f; setTypeface(typeface, Typeface.BOLD) }, 0)
-        add(TextView(this).apply { text = "Experimental video modes. Turn Test mode on, pick lens / size / fps / bit depth, then press the VIDEO shutter. The app measures the real frame rate and only keeps a method that truly delivers it. Motorola lists 120 fps for the main lens only and 30 fps for the ultrawide, so 60 fps there may be refused by the hardware; this panel tells you."; setTextColor(dim); textSize = 10f }, 2)
+        add(TextView(this).apply { text = "Experimental video modes. Turn Test mode on, pick lens / size / fps / depth, then press the VIDEO shutter. The app measures what is really captured and only keeps a method that delivers it. SMVR (MediaTek slow motion) files are stamped as slow motion, so a real-time copy is written next to them. If a mode fails, tap Copy report and send it to Claude."; setTextColor(dim); textSize = 10f }, 2)
         add(choiceRow("Lens", engine.back.map { lensLabel(it) }, { engine.back.indexOf(tLens).coerceAtLeast(0) }, { tLens = engine.back[it] }))
-        add(choiceRow("Size", listOf("1080p", "4K"), { if (tH == 2160) 1 else 0 }, { tH = if (it == 1) 2160 else 1080 }))
+        add(choiceRow("Size", listOf("720p", "1080p", "4K"), { hVals.indexOf(tH).coerceAtLeast(0) }, { tH = hVals[it] }))
         add(choiceRow("FPS", fpsVals.map { "$it" }, { fpsVals.indexOf(tFps).coerceAtLeast(0) }, { tFps = fpsVals[it] }))
         add(choiceRow("Depth", listOf("8-bit", "10-bit HLG", "HDR10", "HDR10+"), { drVals.indexOf(tDr).coerceAtLeast(0) }, { tDr = drVals[it] }))
         add(choiceRow("Method", TMethod.values().map { it.label }, { tMethod.ordinal }, { tMethod = TMethod.values()[it] }))
         testHint = TextView(this).apply { setTextColor(dim); textSize = 10f }; add(testHint, 4)
+        customEdit = EditText(this).apply {
+            setTextColor(txt); setHintTextColor(dim); textSize = 10f; typeface = Typeface.MONOSPACE; minLines = 3; gravity = Gravity.TOP
+            hint = "Custom keys for method 'Custom', one per line:\ncom.mediatek.smvrfeature.smvrMode=1\n@session=0x8001  @burst=4  @range=120-120  @preview=0\n(prefix values b: l: f: for byte/long/float)"
+            background = pillBg("#1E1E22", 10); setPadding(dp(8), dp(6), dp(8), dp(6)); setText(Prefs.str("t_custom", ""))
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                override fun onTextChanged(a: CharSequence?, b: Int, c: Int, d: Int) {}
+                override fun afterTextChanged(e: android.text.Editable?) { Prefs.putStr("t_custom", e?.toString() ?: ""); if (::testHint.isInitialized) refreshTest() }
+            })
+        }
+        add(customEdit, 4)
         add(settingChip("Test mode", { if (tOn) "ON" else "OFF" }) { toggleTest() })
         add(settingChip("Stabilisation", { if (tEis) "EIS on (can cap fps)" else "off" }) { tEis = !tEis; refreshTest() })
+        lab.retime = Prefs.int("t_rt", 1) == 1
+        add(settingChip("Real-time copy of slow-mo", { if (lab.retime) "ON" else "OFF" }) { lab.retime = !lab.retime; Prefs.put("t_rt", if (lab.retime) 1 else 0) })
         add(settingChip("Camera info", { "all lenses" }) { showDump() })
+        add(settingChip("Debug log", { "view / copy" }) { showLog() })
+        add(settingChip("Copy report", { "info + log" }) { copyText("Zenith report", report()) })
+        add(settingChip("Clear log", { "" }) { DebugLog.clear(this); toast("Log cleared") })
         testStatus = TextView(this).apply { setTextColor(txt); textSize = 11f; text = "Ready" }; add(testStatus, 6)
         refreshTest()
-        return ScrollView(this).apply { visibility = View.GONE; addView(p); layoutParams = LinearLayout.LayoutParams(M, dp(260)) }
+        return ScrollView(this).apply { visibility = View.GONE; addView(p); layoutParams = LinearLayout.LayoutParams(M, dp(300)) }
     }
     private fun refreshTest() {
+        lab.customText = customEdit.text.toString()
         Prefs.put("t_h", tH); Prefs.put("t_fps", tFps); Prefs.put("t_m", tMethod.ordinal); Prefs.put("t_dr", tDr.toInt()); Prefs.put("t_eis", if (tEis) 1 else 0)
         val l = tLens ?: return
         testHint.text = runCatching { lab.hint(l, tSize(), tFps, tDr) }.getOrDefault("")
@@ -435,12 +452,22 @@ class MainActivity : Activity() {
         testStatus.text = "Starting…"
         engine.release { lab.start(l, sz, f, m, o, e, dr) }
     }
-    private fun showDump() {
-        val t = engine.back.joinToString("\n\n") { lab.describe(it) }; DebugLog.w("CAMERA INFO\n$t")
-        val body = TextView(this).apply { text = t; textSize = 11f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(dp(16), dp(8), dp(16), dp(8)) }
-        AlertDialog.Builder(this).setTitle("Camera info").setView(ScrollView(this).apply { addView(body) }).setPositiveButton("Close", null)
-            .setNeutralButton("Share") { _, _ -> startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, t), "Share camera info")) }.show()
+    private fun report() = engine.back.joinToString("\n\n") { lab.describe(it) } + "\n\n===== LOG =====\n" + DebugLog.all(this, 40_000)
+    private fun copyText(label: String, t: String) {
+        (getSystemService(CLIPBOARD_SERVICE) as android.content.ClipboardManager).setPrimaryClip(android.content.ClipData.newPlainText(label, t))
+        toast("Copied ${t.length} characters")
     }
+    /** Selectable text panel with a Copy button (stays open after copying) and Share. */
+    private fun showText(title: String, src: String, bottom: Boolean) {
+        val body = TextView(this).apply { text = src; textSize = 10f; typeface = Typeface.MONOSPACE; setTextIsSelectable(true); setPadding(dp(14), dp(8), dp(14), dp(8)) }
+        val scroll = ScrollView(this).apply { addView(body) }
+        val dlg = AlertDialog.Builder(this).setTitle(title).setView(scroll).setPositiveButton("Copy", null).setNeutralButton("Share", null).setNegativeButton("Close", null).show()
+        dlg.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener { copyText(title, src) }
+        dlg.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener { startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/plain").putExtra(Intent.EXTRA_TEXT, src), title)) }
+        if (bottom) scroll.post { scroll.fullScroll(View.FOCUS_DOWN) }
+    }
+    private fun showDump() { val t = engine.back.joinToString("\n\n") { lab.describe(it) }; DebugLog.w("CAMERA INFO\n$t"); showText("Camera info", t, false) }
+    private fun showLog() = showText("Debug log", DebugLog.all(this), true)
 
     // ---- focus ----
     private fun toggleMf() {

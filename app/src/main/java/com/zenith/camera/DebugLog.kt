@@ -11,6 +11,8 @@ object DebugLog {
     private var f: File? = null
     fun init(c: Context) { f = File(c.filesDir, "zenith.log").also { if (it.length() > 200_000) it.delete() } }
     fun tail(c: Context): String = runCatching { File(c.filesDir, "zenith.log").readLines().takeLast(60).joinToString("\n") }.getOrDefault("").ifBlank { "(empty)" }
+    /** The last [max] characters of the log, for the in-app log panel and its copy button. */
+    fun all(c: Context, max: Int = 60_000): String = runCatching { File(c.filesDir, "zenith.log").readText().takeLast(max) }.getOrDefault("").ifBlank { "(empty)" }
     fun clear(c: Context) { runCatching { File(c.filesDir, "zenith.log").delete() } }
     fun w(msg: String) {
         Log.w("Zenith", msg)
